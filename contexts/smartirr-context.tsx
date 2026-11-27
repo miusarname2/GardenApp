@@ -1,13 +1,8 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { Subscription } from 'react-native-ble-plx';
 
-import { bleManager } from '@/constants/ble';
 import {
   DEFAULT_SMARTIRR_CONFIG,
   SMARTIRR_CSV_COLUMNS,
-  SMARTIRR_RX_CHARACTERISTIC_UUID,
-  SMARTIRR_SERVICE_UUID,
-  SMARTIRR_TX_CHARACTERISTIC_UUID,
   SmartIrrConfig,
   SmartIrrCsvRange,
   SmartIrrLiveSample,
@@ -28,6 +23,7 @@ import {
 
 const MAX_LIVE_SAMPLES = 40;
 const SYNC_TIMEOUT_MS = 15000;
+const TELEMETRY_THROTTLE_MS = 500;
 
 export interface SmartIrrSyncState {
   active: boolean;
@@ -177,7 +173,10 @@ function readFallbackMetricsHistory(): SmartIrrRecord[] {
         modo: 1,
         hum: row.hydration ?? null,
         t_suelo: row.temperature ?? null,
-        v_banco: row.battery_panel != null ? Number((12.4 + (row.battery_panel / 100) * 1.6).toFixed(2)) : null,
+        v_banco:
+          row.battery_panel != null
+            ? Number((12.4 + (row.battery_panel / 100) * 1.6).toFixed(2))
+            : null,
       };
     });
   } catch {
@@ -217,17 +216,15 @@ function readInitialLiveSamplesFromMetrics(): SmartIrrLiveSample[] {
     }>(
       'SELECT hydration, temperature, battery_panel, created_at FROM metrics ORDER BY created_at DESC LIMIT 20',
     );
-    return rows
-      .reverse()
-      .map((row) => ({
-        at: new Date(row.created_at).getTime() || Date.now(),
-        humidity: row.hydration ?? null,
-        soilTemp: row.temperature ?? null,
-        voltage:
-          row.battery_panel != null
-            ? Number((12.4 + (row.battery_panel / 100) * 1.6).toFixed(2))
-            : null,
-      }));
+    return rows.reverse().map((row) => ({
+      at: new Date(row.created_at).getTime() || Date.now(),
+      humidity: row.hydration ?? null,
+      soilTemp: row.temperature ?? null,
+      voltage:
+        row.battery_panel != null
+          ? Number((12.4 + (row.battery_panel / 100) * 1.6).toFixed(2))
+          : null,
+    }));
   } catch {
     return [];
   }
@@ -235,10 +232,16 @@ function readInitialLiveSamplesFromMetrics(): SmartIrrLiveSample[] {
 
 export function SmartIrrProvider({ children }: { children: React.ReactNode }) {
   const { t, strings } = useTranslation();
-  const { metrics, connectionStatus, isMockData, activeSensorId } = useSensorContext();
+  const {
+    metrics,
+    connectionStatus,
+    isMockData,
+    hasSmartIrrProtocol,
+    sendSmartIrrCommand,
+    subscribeSmartIrrLines,
+  } = useSensorContext();
 
   const [isInitialLoading, setIsInitialLoading] = useState(true);
-  const [hasControllerProtocol, setHasControllerProtocol] = useState(false);
   const [isBusy, setIsBusy] = useState(false);
   const [isWatering, setIsWatering] = useState(false);
   const [wateringRemainingSec, setWateringRemainingSec] = useState(0);
@@ -273,8 +276,12 @@ export function SmartIrrProvider({ children }: { children: React.ReactNode }) {
     errorMessage: null,
   });
 
-  const txBufferRef = useRef('');
   const csvColsRef = useRef<string[]>([...SMARTIRR_CSV_COLUMNS]);
+  const pendingTelemetryRef = useRef<SmartIrrTelemetry | null>(null);
+  const telemetryFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTelemetryFlushAtRef = useRef(0);
+  const lastWateringCommandAtRef = useRef(0);
+
   const syncRuntimeRef = useRef<{
     active: boolean;
     expected: number;
@@ -291,21 +298,51 @@ export function SmartIrrProvider({ children }: { children: React.ReactNode }) {
     resolve: null,
   });
 
-  const sendQueueRef = useRef<Promise<void>>(Promise.resolve());
-  const rxAvailableRef = useRef(false);
-  const activeSensorIdRef = useRef<string | null>(activeSensorId);
   const wateringTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const isWateringRef = useRef(false);
   const stringsRef = useRef(strings);
   const tRef = useRef(t);
 
   useEffect(() => {
-    activeSensorIdRef.current = activeSensorId;
-  }, [activeSensorId]);
+    isWateringRef.current = isWatering;
+  }, [isWatering]);
 
   useEffect(() => {
     stringsRef.current = strings;
     tRef.current = t;
   }, [strings, t]);
+
+  const stopCountdown = useCallback(() => {
+    if (wateringTimerRef.current) {
+      clearInterval(wateringTimerRef.current);
+      wateringTimerRef.current = null;
+    }
+    isWateringRef.current = false;
+    setIsWatering(false);
+    setWateringRemainingSec(0);
+  }, []);
+
+  const startCountdown = useCallback((seconds: number) => {
+    if (wateringTimerRef.current) clearInterval(wateringTimerRef.current);
+    lastWateringCommandAtRef.current = Date.now();
+    isWateringRef.current = true;
+    setIsWatering(true);
+    setWateringRemainingSec(seconds);
+    wateringTimerRef.current = setInterval(() => {
+      setWateringRemainingSec((prev) => {
+        if (prev <= 1) {
+          if (wateringTimerRef.current) {
+            clearInterval(wateringTimerRef.current);
+            wateringTimerRef.current = null;
+          }
+          isWateringRef.current = false;
+          setIsWatering(false);
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+  }, []);
 
   const refreshLocalData = useCallback(() => {
     const stored = readLocalRecordsFromDb();
@@ -314,7 +351,6 @@ export function SmartIrrProvider({ children }: { children: React.ReactNode }) {
     setLastSyncAt(savedLastSync);
   }, []);
 
-  // Load local SQLite state asynchronously on mount without synchronous setState warnings
   useEffect(() => {
     let active = true;
     const timer = setTimeout(() => {
@@ -330,9 +366,9 @@ export function SmartIrrProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  // Feed live sparkline from existing SensorContext metrics whenever active sensor emits
+  // Feed live sparkline from fallback/FE00 metrics only when SmartIrr JSON stream is inactive
   useEffect(() => {
-    if (!metrics) return;
+    if (!metrics || hasSmartIrrProtocol) return;
     const timer = setTimeout(() => {
       setLiveSamples((prev) => {
         const nextSample: SmartIrrLiveSample = {
@@ -341,55 +377,61 @@ export function SmartIrrProvider({ children }: { children: React.ReactNode }) {
           soilTemp: metrics.temp ?? null,
           voltage: Number((12.4 + (metrics.batPanel / 100) * 1.6).toFixed(2)),
         };
-        const updated = [...prev, nextSample];
-        return updated.slice(-MAX_LIVE_SAMPLES);
+        return [...prev, nextSample].slice(-MAX_LIVE_SAMPLES);
       });
     }, 0);
     return () => clearTimeout(timer);
-  }, [metrics]);
+  }, [hasSmartIrrProtocol, metrics]);
 
-  const finishSync = useCallback(
-    (ok: boolean, message: string) => {
-      const runtime = syncRuntimeRef.current;
-      if (runtime.timeout) {
-        clearTimeout(runtime.timeout);
-        runtime.timeout = null;
+  const finishSync = useCallback((ok: boolean, messageOverride?: string) => {
+    const runtime = syncRuntimeRef.current;
+    if (runtime.timeout) {
+      clearTimeout(runtime.timeout);
+      runtime.timeout = null;
+    }
+    const receivedCount = runtime.received;
+    if (runtime.batch.length > 0) {
+      upsertRecordsToDb(runtime.batch);
+      runtime.batch = [];
+    }
+    runtime.active = false;
+
+    const updatedRecords = readLocalRecordsFromDb();
+    setRecords(updatedRecords);
+
+    let syncedTimestamp = readMetaFromDb('smartirr_last_sync_at');
+    if (ok) {
+      if (updatedRecords.length > 0) {
+        writeMetaToDb('smartirr_last_seq', String(updatedRecords[updatedRecords.length - 1].seq));
       }
-      if (runtime.batch.length > 0) {
-        upsertRecordsToDb(runtime.batch);
-        runtime.batch = [];
-      }
-      runtime.active = false;
+      syncedTimestamp = new Date().toISOString();
+      writeMetaToDb('smartirr_last_sync_at', syncedTimestamp);
+      setLastSyncAt(syncedTimestamp);
+    }
 
-      const updatedRecords = readLocalRecordsFromDb();
-      setRecords(updatedRecords);
+    const finalMessage =
+      messageOverride ??
+      (receivedCount > 0
+        ? tRef.current('monitoring.data.syncSuccess', {
+            added: receivedCount,
+            total: updatedRecords.length,
+          })
+        : stringsRef.current.monitoring.data.syncNoNew);
 
-      let syncedTimestamp = readMetaFromDb('smartirr_last_sync_at');
-      if (ok) {
-        if (updatedRecords.length > 0) {
-          writeMetaToDb('smartirr_last_seq', String(updatedRecords[updatedRecords.length - 1].seq));
-        }
-        syncedTimestamp = new Date().toISOString();
-        writeMetaToDb('smartirr_last_sync_at', syncedTimestamp);
-        setLastSyncAt(syncedTimestamp);
-      }
+    setSyncState({
+      active: false,
+      received: receivedCount,
+      expected: runtime.expected,
+      progress: ok ? 1 : 0,
+      lastSyncAt: syncedTimestamp,
+      statusMessage: ok ? finalMessage : null,
+      errorMessage: ok ? null : finalMessage,
+    });
 
-      setSyncState({
-        active: false,
-        received: runtime.received,
-        expected: runtime.expected,
-        progress: ok ? 1 : 0,
-        lastSyncAt: syncedTimestamp,
-        statusMessage: ok ? message : null,
-        errorMessage: ok ? null : message,
-      });
-
-      const resolve = runtime.resolve;
-      runtime.resolve = null;
-      resolve?.({ ok, message });
-    },
-    [],
-  );
+    const resolve = runtime.resolve;
+    runtime.resolve = null;
+    resolve?.({ ok, message: finalMessage });
+  }, []);
 
   const applyCfgKv = useCallback((kv: Record<string, string>) => {
     setConfig((prev) => {
@@ -407,6 +449,9 @@ export function SmartIrrProvider({ children }: { children: React.ReactNode }) {
         max: toNumericOrNull(kv.max) ?? prev.max,
         vi: kv.vi != null && kv.vi !== 'no' ? kv.vi : prev.vi,
         vf: kv.vf != null && kv.vf !== 'no' ? kv.vf : prev.vf,
+        log: toNumericOrNull(kv.log) ?? prev.log,
+        den: toNumericOrNull(kv.den) ?? prev.den,
+        ciclo: toNumericOrNull(kv.ciclo) ?? prev.ciclo,
         zona: toNumericOrNull(kv.zona) ?? prev.zona,
       };
       writeMetaToDb('smartirr_config', JSON.stringify(next));
@@ -414,28 +459,68 @@ export function SmartIrrProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
+  const flushPendingTelemetry = useCallback(() => {
+    const batch = pendingTelemetryRef.current;
+    pendingTelemetryRef.current = null;
+    telemetryFlushTimerRef.current = null;
+    if (!batch) return;
+
+    lastTelemetryFlushAtRef.current = Date.now();
+    setTelemetry((prev) => ({ ...prev, ...batch }));
+
+    if (batch.modo) {
+      const normalized = normalizeMode(batch.modo);
+      setConfig((prev) => (prev.modo === normalized ? prev : { ...prev, modo: normalized }));
+    }
+
+    if (typeof batch.d === 'number') {
+      if (batch.d > 0) {
+        setIsWatering(true);
+      } else if (Date.now() - lastWateringCommandAtRef.current > 2500) {
+        stopCountdown();
+      }
+    }
+
+    setLiveSamples((prev) => {
+      const next: SmartIrrLiveSample = {
+        at: Date.now(),
+        humidity: batch.h ?? null,
+        soilTemp: batch.ts ?? null,
+        voltage: batch.v ?? null,
+      };
+      return [...prev, next].slice(-MAX_LIVE_SAMPLES);
+    });
+  }, [stopCountdown]);
+
+  const scheduleTelemetryUpdate = useCallback(
+    (parsed: SmartIrrTelemetry) => {
+      pendingTelemetryRef.current = {
+        ...(pendingTelemetryRef.current ?? {}),
+        ...parsed,
+      };
+
+      const elapsed = Date.now() - lastTelemetryFlushAtRef.current;
+      if (elapsed >= TELEMETRY_THROTTLE_MS && !telemetryFlushTimerRef.current) {
+        flushPendingTelemetry();
+        return;
+      }
+
+      if (!telemetryFlushTimerRef.current) {
+        telemetryFlushTimerRef.current = setTimeout(
+          flushPendingTelemetry,
+          Math.max(50, TELEMETRY_THROTTLE_MS - elapsed),
+        );
+      }
+    },
+    [flushPendingTelemetry],
+  );
+
   const handleSmartIrrLine = useCallback(
     (line: string) => {
       if (line.startsWith('{')) {
         try {
           const parsed = JSON.parse(line) as SmartIrrTelemetry;
-          setTelemetry((prev) => ({ ...prev, ...parsed }));
-          if (parsed.modo) {
-            const normalized = normalizeMode(parsed.modo);
-            setConfig((prev) => (prev.modo === normalized ? prev : { ...prev, modo: normalized }));
-          }
-          if (typeof parsed.d === 'number') {
-            setIsWatering(parsed.d > 0);
-          }
-          setLiveSamples((prev) => {
-            const next: SmartIrrLiveSample = {
-              at: Date.now(),
-              humidity: parsed.h ?? null,
-              soilTemp: parsed.ts ?? null,
-              voltage: parsed.v ?? null,
-            };
-            return [...prev, next].slice(-MAX_LIVE_SAMPLES);
-          });
+          scheduleTelemetryUpdate(parsed);
         } catch {
           // Ignore partial JSON frame
         }
@@ -463,7 +548,7 @@ export function SmartIrrProvider({ children }: { children: React.ReactNode }) {
         }
         const progress =
           runtime.expected > 0 ? Math.min(1, runtime.received / runtime.expected) : 0;
-        if (runtime.received % 25 === 0 || runtime.received === runtime.expected) {
+        if (runtime.received % 50 === 0 || runtime.received === runtime.expected) {
           setSyncState((prev) => ({
             ...prev,
             received: runtime.received,
@@ -489,6 +574,7 @@ export function SmartIrrProvider({ children }: { children: React.ReactNode }) {
       }
       if (body.startsWith('CFG ')) {
         applyCfgKv(parseKv(body));
+        setLastActionFeedback({ ok: true, message: stringsRef.current.monitoring.irrigation.readSuccess });
         return;
       }
       if (body.startsWith('MODO ')) {
@@ -499,6 +585,16 @@ export function SmartIrrProvider({ children }: { children: React.ReactNode }) {
           writeMetaToDb('smartirr_config', JSON.stringify(next));
           return next;
         });
+        setLastActionFeedback({
+          ok: true,
+          message: tRef.current('monitoring.irrigation.modeChangedSuccess', {
+            mode: stringsRef.current.monitoring.status.modes[nextMode],
+          }),
+        });
+        return;
+      }
+      if (body.startsWith('SET ok')) {
+        setLastActionFeedback({ ok: true, message: body.slice(0, 140) });
         return;
       }
       if (body.startsWith('SYNC ')) {
@@ -528,126 +624,77 @@ export function SmartIrrProvider({ children }: { children: React.ReactNode }) {
         return;
       }
       if (body.startsWith('FIN ')) {
-        const runtime = syncRuntimeRef.current;
-        const totalAfter = readLocalRecordsFromDb().length + runtime.batch.length;
-        const msg =
-          runtime.received > 0
-            ? tRef.current('monitoring.data.syncSuccess', {
-                added: runtime.received,
-                total: totalAfter,
-              })
-            : stringsRef.current.monitoring.data.syncNoNew;
-        finishSync(true, msg);
+        finishSync(true);
         return;
       }
       if (body.startsWith('RIEGO ')) {
         if (body.includes('terminado') || body.includes('detenido')) {
-          setIsWatering(false);
-          setWateringRemainingSec(0);
+          stopCountdown();
         }
+        setLastActionFeedback({ ok: true, message: body.replace(/^RIEGO /, 'Riego ').slice(0, 140) });
         return;
       }
-      if (body.startsWith('ERROR')) {
-        setControllerError(body);
+      if (/^ALARMA|^PROTECCI|^ERROR/.test(body)) {
+        if (body.startsWith('ALARMA') || body.startsWith('PROTECCI')) {
+          stopCountdown();
+        }
+        setControllerError(body.slice(0, 140));
+        setLastActionFeedback({ ok: false, message: body.slice(0, 140) });
       }
     },
-    [applyCfgKv, finishSync],
+    [applyCfgKv, finishSync, scheduleTelemetryUpdate, stopCountdown],
   );
 
-  // Attach to SmartIrr GATT service (6e400001-...) when a BLE controller is connected
+  // Subscribe to the single shared BLE TX stream from SensorDataProvider and run handshake HORA + CFG
   useEffect(() => {
-    if (isMockData || connectionStatus !== 'connected' || !activeSensorId) {
-      rxAvailableRef.current = false;
-      const tmr = setTimeout(() => {
-        setHasControllerProtocol(false);
-      }, 0);
-      return () => clearTimeout(tmr);
+    const unsubscribe = subscribeSmartIrrLines(handleSmartIrrLine);
+
+    if (hasSmartIrrProtocol && !isMockData && connectionStatus === 'connected') {
+      const epochCmd = `HORA ${Math.floor(Date.now() / 1000)}`;
+      void sendSmartIrrCommand(epochCmd)
+        .then(() => sendSmartIrrCommand('CFG'))
+        .catch((err) => {
+          console.warn('[SmartIrr] Initial HORA/CFG handshake failed:', err);
+        });
     }
 
-    let cancelled = false;
-    let subscription: Subscription | null = null;
-
-    (async () => {
-      try {
-        const devices = await bleManager.devices([activeSensorId]);
-        const device = devices[0];
-        if (!device || cancelled) return;
-
-        const services = await device.services();
-        const hasSmartIrr = services.some(
-          (svc) => svc.uuid.toUpperCase() === SMARTIRR_SERVICE_UUID.toUpperCase(),
-        );
-        if (!hasSmartIrr || cancelled) {
-          rxAvailableRef.current = false;
-          setHasControllerProtocol(false);
-          return;
-        }
-
-        const chars = await device.characteristicsForService(SMARTIRR_SERVICE_UUID);
-        const hasRx = chars.some(
-          (c) => c.uuid.toUpperCase() === SMARTIRR_RX_CHARACTERISTIC_UUID.toUpperCase(),
-        );
-        rxAvailableRef.current = hasRx;
-        setHasControllerProtocol(true);
-        txBufferRef.current = '';
-
-        subscription = device.monitorCharacteristicForService(
-          SMARTIRR_SERVICE_UUID,
-          SMARTIRR_TX_CHARACTERISTIC_UUID,
-          (err, char) => {
-            if (err || !char?.value || cancelled) return;
-            try {
-              const decoded = globalThis.atob(char.value);
-              txBufferRef.current += decoded;
-              let idx = txBufferRef.current.indexOf('\n');
-              while (idx >= 0) {
-                const line = txBufferRef.current.slice(0, idx).trim();
-                txBufferRef.current = txBufferRef.current.slice(idx + 1);
-                if (line) handleSmartIrrLine(line);
-                idx = txBufferRef.current.indexOf('\n');
-              }
-              if (txBufferRef.current.length > 4096) {
-                txBufferRef.current = '';
-              }
-            } catch {
-              // Ignore malformed chunk
-            }
-          },
-        );
-
-        if (hasRx) {
-          const epochCmd = `HORA ${Math.floor(Date.now() / 1000)}`;
-          await device.writeCharacteristicWithResponseForService(
-            SMARTIRR_SERVICE_UUID,
-            SMARTIRR_RX_CHARACTERISTIC_UUID,
-            globalThis.btoa(epochCmd),
-          );
-          await device.writeCharacteristicWithResponseForService(
-            SMARTIRR_SERVICE_UUID,
-            SMARTIRR_RX_CHARACTERISTIC_UUID,
-            globalThis.btoa('CFG'),
-          );
-        }
-      } catch (err) {
-        console.warn('[SmartIrr] GATT attach skipped/failed:', err);
-        if (!cancelled) {
-          rxAvailableRef.current = false;
-          setHasControllerProtocol(false);
-        }
-      }
-    })();
-
     return () => {
-      cancelled = true;
-      rxAvailableRef.current = false;
-      subscription?.remove();
+      unsubscribe();
     };
-  }, [activeSensorId, connectionStatus, handleSmartIrrLine, isMockData]);
+  }, [
+    connectionStatus,
+    handleSmartIrrLine,
+    hasSmartIrrProtocol,
+    isMockData,
+    sendSmartIrrCommand,
+    subscribeSmartIrrLines,
+  ]);
+
+  // Handle unexpected disconnect mid-irrigation or mid-sync so UI never remains stuck
+  useEffect(() => {
+    if (isMockData || connectionStatus === 'connected') return;
+
+    const timer = setTimeout(() => {
+      if (isWateringRef.current) {
+        stopCountdown();
+        const errMsg = stringsRef.current.monitoring.irrigation.errors.notConnected;
+        setControllerError(errMsg);
+        setLastActionFeedback({ ok: false, message: errMsg });
+      }
+
+      if (syncRuntimeRef.current.active) {
+        finishSync(false, stringsRef.current.monitoring.irrigation.errors.notConnected);
+      }
+    }, 0);
+
+    return () => clearTimeout(timer);
+  }, [connectionStatus, finishSync, isMockData, stopCountdown]);
 
   useEffect(() => {
     return () => {
       if (wateringTimerRef.current) clearInterval(wateringTimerRef.current);
       if (syncRuntimeRef.current.timeout) clearTimeout(syncRuntimeRef.current.timeout);
+      if (telemetryFlushTimerRef.current) clearTimeout(telemetryFlushTimerRef.current);
     };
   }, []);
 
@@ -655,57 +702,18 @@ export function SmartIrrProvider({ children }: { children: React.ReactNode }) {
     async (cmd: string): Promise<void> => {
       if (isMockData) return;
 
-      const deviceId = activeSensorIdRef.current;
-      if (connectionStatus !== 'connected' || !deviceId || !rxAvailableRef.current) {
+      if (connectionStatus !== 'connected' || !hasSmartIrrProtocol) {
         throw new Error(stringsRef.current.monitoring.irrigation.errors.notConnected);
       }
 
-      const encoded = globalThis.btoa(cmd);
-      const next = sendQueueRef.current.then(async () => {
-        await bleManager.writeCharacteristicWithResponseForDevice(
-          deviceId,
-          SMARTIRR_SERVICE_UUID,
-          SMARTIRR_RX_CHARACTERISTIC_UUID,
-          encoded,
-        );
-      });
-      sendQueueRef.current = next.catch(() => undefined);
-      await next;
+      await sendSmartIrrCommand(cmd);
     },
-    [connectionStatus, isMockData],
+    [connectionStatus, hasSmartIrrProtocol, isMockData, sendSmartIrrCommand],
   );
-
-  const startCountdown = useCallback((seconds: number) => {
-    if (wateringTimerRef.current) clearInterval(wateringTimerRef.current);
-    setIsWatering(true);
-    setWateringRemainingSec(seconds);
-    wateringTimerRef.current = setInterval(() => {
-      setWateringRemainingSec((prev) => {
-        if (prev <= 1) {
-          if (wateringTimerRef.current) {
-            clearInterval(wateringTimerRef.current);
-            wateringTimerRef.current = null;
-          }
-          setIsWatering(false);
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-  }, []);
-
-  const stopCountdown = useCallback(() => {
-    if (wateringTimerRef.current) {
-      clearInterval(wateringTimerRef.current);
-      wateringTimerRef.current = null;
-    }
-    setIsWatering(false);
-    setWateringRemainingSec(0);
-  }, []);
 
   const setMode = useCallback(
     async (mode: SmartIrrMode): Promise<ActionResult> => {
-      if (!isMockData && (connectionStatus !== 'connected' || !hasControllerProtocol)) {
+      if (!isMockData && (connectionStatus !== 'connected' || !hasSmartIrrProtocol)) {
         const res = { ok: false, message: strings.monitoring.irrigation.errors.notConnected };
         setLastActionFeedback(res);
         return res;
@@ -741,12 +749,12 @@ export function SmartIrrProvider({ children }: { children: React.ReactNode }) {
         setIsBusy(false);
       }
     },
-    [connectionStatus, hasControllerProtocol, isMockData, sendCommand, strings, t],
+    [connectionStatus, hasSmartIrrProtocol, isMockData, sendCommand, strings, t],
   );
 
   const startManualWatering = useCallback(
     async (seconds: number): Promise<ActionResult> => {
-      if (!isMockData && (connectionStatus !== 'connected' || !hasControllerProtocol)) {
+      if (!isMockData && (connectionStatus !== 'connected' || !hasSmartIrrProtocol)) {
         const res = { ok: false, message: strings.monitoring.irrigation.errors.notConnected };
         setLastActionFeedback(res);
         return res;
@@ -774,11 +782,11 @@ export function SmartIrrProvider({ children }: { children: React.ReactNode }) {
         setIsBusy(false);
       }
     },
-    [connectionStatus, hasControllerProtocol, isMockData, sendCommand, startCountdown, strings, t],
+    [connectionStatus, hasSmartIrrProtocol, isMockData, sendCommand, startCountdown, strings, t],
   );
 
   const stopWatering = useCallback(async (): Promise<ActionResult> => {
-    if (!isMockData && (connectionStatus !== 'connected' || !hasControllerProtocol)) {
+    if (!isMockData && (connectionStatus !== 'connected' || !hasSmartIrrProtocol)) {
       const res = { ok: false, message: strings.monitoring.irrigation.errors.notConnected };
       setLastActionFeedback(res);
       return res;
@@ -801,10 +809,10 @@ export function SmartIrrProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setIsBusy(false);
     }
-  }, [connectionStatus, hasControllerProtocol, isMockData, sendCommand, stopCountdown, strings]);
+  }, [connectionStatus, hasSmartIrrProtocol, isMockData, sendCommand, stopCountdown, strings]);
 
   const readConfig = useCallback(async (): Promise<ActionResult> => {
-    if (!isMockData && (connectionStatus !== 'connected' || !hasControllerProtocol)) {
+    if (!isMockData && (connectionStatus !== 'connected' || !hasSmartIrrProtocol)) {
       const res = { ok: false, message: strings.monitoring.irrigation.errors.notConnected };
       setLastActionFeedback(res);
       return res;
@@ -832,11 +840,11 @@ export function SmartIrrProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setIsBusy(false);
     }
-  }, [connectionStatus, hasControllerProtocol, isMockData, sendCommand, strings]);
+  }, [connectionStatus, hasSmartIrrProtocol, isMockData, sendCommand, strings]);
 
   const saveConfig = useCallback(
     async (nextConfig: SmartIrrConfig): Promise<ActionResult> => {
-      if (!isMockData && (connectionStatus !== 'connected' || !hasControllerProtocol)) {
+      if (!isMockData && (connectionStatus !== 'connected' || !hasSmartIrrProtocol)) {
         const res = { ok: false, message: strings.monitoring.irrigation.errors.notConnected };
         setLastActionFeedback(res);
         return res;
@@ -855,11 +863,15 @@ export function SmartIrrProvider({ children }: { children: React.ReactNode }) {
         'max',
         'vi',
         'vf',
+        'log',
+        'den',
+        'ciclo',
       ];
 
       const commands: string[] = [];
       for (const key of keys) {
-        const isHourField = key.startsWith('h') && key.length === 2 || key === 'vi' || key === 'vf';
+        const isHourField =
+          (key.startsWith('h') && key.length === 2) || key === 'vi' || key === 'vf';
         const currentVal = config[key];
         const nextVal = nextConfig[key];
         if (isHourField) {
@@ -904,7 +916,7 @@ export function SmartIrrProvider({ children }: { children: React.ReactNode }) {
         setIsBusy(false);
       }
     },
-    [config, connectionStatus, hasControllerProtocol, isMockData, sendCommand, strings],
+    [config, connectionStatus, hasSmartIrrProtocol, isMockData, sendCommand, strings],
   );
 
   const syncRecords = useCallback(async (): Promise<ActionResult> => {
@@ -912,7 +924,7 @@ export function SmartIrrProvider({ children }: { children: React.ReactNode }) {
       return { ok: false, message: strings.monitoring.data.syncingButton };
     }
 
-    if (!isMockData && (connectionStatus !== 'connected' || !hasControllerProtocol)) {
+    if (!isMockData && (connectionStatus !== 'connected' || !hasSmartIrrProtocol)) {
       const msg = strings.monitoring.irrigation.errors.notConnected;
       setSyncState((prev) => ({ ...prev, errorMessage: msg, statusMessage: null }));
       return { ok: false, message: msg };
@@ -934,7 +946,6 @@ export function SmartIrrProvider({ children }: { children: React.ReactNode }) {
     }
 
     if (isMockData) {
-      // Demo / SQLite fallback sync: imports from `metrics` table into `smartirr_records`
       setSyncState((prev) => ({
         ...prev,
         active: true,
@@ -1004,16 +1015,13 @@ export function SmartIrrProvider({ children }: { children: React.ReactNode }) {
       }, SYNC_TIMEOUT_MS);
 
       sendCommand(`SYNC ${localLastSeq + 1}`).catch((err: any) => {
-        finishSync(
-          false,
-          err?.message || strings.monitoring.irrigation.errors.commandFailed,
-        );
+        finishSync(false, err?.message || strings.monitoring.irrigation.errors.commandFailed);
       });
     });
   }, [
     connectionStatus,
     finishSync,
-    hasControllerProtocol,
+    hasSmartIrrProtocol,
     isMockData,
     sendCommand,
     strings,
@@ -1023,7 +1031,8 @@ export function SmartIrrProvider({ children }: { children: React.ReactNode }) {
 
   const exportCsv = useCallback(
     async (range: SmartIrrCsvRange): Promise<ActionResult & { count?: number }> => {
-      const sourceRecords = records.length > 0 ? records : isMockData ? readFallbackMetricsHistory() : [];
+      const sourceRecords =
+        records.length > 0 ? records : isMockData ? readFallbackMetricsHistory() : [];
       if (sourceRecords.length === 0) {
         return { ok: false, message: strings.monitoring.data.exportEmpty };
       }
@@ -1057,7 +1066,9 @@ export function SmartIrrProvider({ children }: { children: React.ReactNode }) {
     try {
       const db = getDb();
       db.runSync('DELETE FROM smartirr_records');
-      db.runSync("DELETE FROM smartirr_meta WHERE key IN ('smartirr_last_seq', 'smartirr_last_sync_at')");
+      db.runSync(
+        "DELETE FROM smartirr_meta WHERE key IN ('smartirr_last_seq', 'smartirr_last_sync_at')",
+      );
       setRecords([]);
       setLastSyncAt(null);
       setSyncState({
@@ -1079,7 +1090,8 @@ export function SmartIrrProvider({ children }: { children: React.ReactNode }) {
 
   const dataSummary = useMemo<SmartIrrDataSummary>(() => {
     const timed = resolveRecordTimestamps(records).filter((item) => item.epoch != null);
-    const fromText = timed.length > 0 ? formatSmartIrrLocalDateTime(timed[0].epoch, zonaMin).slice(0, 16) : '—';
+    const fromText =
+      timed.length > 0 ? formatSmartIrrLocalDateTime(timed[0].epoch, zonaMin).slice(0, 16) : '—';
     const toText =
       timed.length > 0
         ? formatSmartIrrLocalDateTime(timed[timed.length - 1].epoch, zonaMin).slice(0, 16)
@@ -1121,7 +1133,7 @@ export function SmartIrrProvider({ children }: { children: React.ReactNode }) {
       records,
       dataSummary,
       syncState,
-      hasControllerProtocol,
+      hasControllerProtocol: hasSmartIrrProtocol,
       isInitialLoading,
       isBusy,
       isWatering,
@@ -1145,7 +1157,7 @@ export function SmartIrrProvider({ children }: { children: React.ReactNode }) {
       controllerError,
       dataSummary,
       exportCsv,
-      hasControllerProtocol,
+      hasSmartIrrProtocol,
       isBusy,
       isInitialLoading,
       isWatering,

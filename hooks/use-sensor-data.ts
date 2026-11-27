@@ -1,27 +1,38 @@
-import { useEffect, useState, useRef, useCallback } from 'react';
-import { Platform, PermissionsAndroid } from 'react-native';
-import { Device, Subscription } from 'react-native-ble-plx';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as ExpoDevice from 'expo-device';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { PermissionsAndroid, Platform } from 'react-native';
+import { Device, Subscription } from 'react-native-ble-plx';
 
 import {
-  bleManager,
-  SENSOR_SERVICE_UUID,
+  BleRawSensorData,
+  ConnectedSensor,
+  ConnectionStatus,
   SENSOR_METRICS_CHARACTERISTIC_UUID,
-  STORAGE_KEY_USE_MOCK_DATA,
-  STORAGE_KEY_CONNECTED_SENSORS,
+  SENSOR_SERVICE_UUID,
   STORAGE_KEY_ACTIVE_SENSOR_ID,
-  // Legacy keys for migration
   STORAGE_KEY_CONNECTED_DEVICE_ID,
   STORAGE_KEY_CONNECTED_DEVICE_NAME,
-  BleRawSensorData,
-  SensorMetrics,
-  ConnectionStatus,
+  STORAGE_KEY_CONNECTED_SENSORS,
+  STORAGE_KEY_USE_MOCK_DATA,
   SavedSensorInfo,
-  ConnectedSensor,
+  SensorMetrics,
+  bleManager,
   mapRawToMetrics,
 } from '@/constants/ble';
+import {
+  SMARTIRR_RX_CHARACTERISTIC_UUID,
+  SMARTIRR_SERVICE_UUID,
+  SMARTIRR_TX_CHARACTERISTIC_UUID,
+  SmartIrrTelemetry,
+} from '@/constants/smartirr';
 import { getDb } from '@/db';
+import { createBleLineStreamDecoder, encodeUtf8ToBase64 } from '@/services/ble-codec';
+
+const RECONNECT_MAX_ATTEMPTS = 5;
+const RECONNECT_BASE_DELAY_MS = 1500;
+const METRICS_THROTTLE_MS = 1000;
+const BLE_WRITE_CHUNK_BYTES = 180;
 
 // ─────────────────────────────────────────────────────────
 // Public Result Type
@@ -29,35 +40,25 @@ import { getDb } from '@/db';
 
 export interface UseSensorDataResult {
   // ── Legacy single-sensor API (retrocompat) ──────────
-  // These always point to the ACTIVE sensor.
-
-  /** Current metrics of the active sensor */
   metrics: SensorMetrics | null;
-  /** Connection status of the active sensor */
   connectionStatus: ConnectionStatus;
-  /** Whether the data source is mock / SQLite fallback */
   isMockData: boolean;
-  /** Human-readable error from the active sensor */
   error: string | null;
-  /** Name of the active sensor */
   deviceName: string | null;
-  /** Reconnect all saved sensors */
   reconnect: () => Promise<void>;
-  /** Switch between mock and real mode */
   setMockMode: (useMock: boolean) => Promise<void>;
 
-  // ── Multi-sensor API (new) ──────────────────────────
-
-  /** All connected/saved sensors with their individual state */
+  // ── Multi-sensor API ────────────────────────────────
   allSensors: ConnectedSensor[];
-  /** Device ID of the currently active sensor (shown in Dashboard) */
   activeSensorId: string | null;
-  /** Change which sensor is shown in Dashboard */
   setActiveSensor: (deviceId: string) => Promise<void>;
-  /** Add and connect a new sensor */
   addSensor: (deviceId: string, name: string) => Promise<void>;
-  /** Disconnect and remove a sensor */
   removeSensor: (deviceId: string) => Promise<void>;
+
+  // ── Shared SmartIrr BLE Channel (single BLE connection) ─
+  hasSmartIrrProtocol: boolean;
+  sendSmartIrrCommand: (command: string) => Promise<void>;
+  subscribeSmartIrrLines: (listener: (line: string) => void) => () => void;
 }
 
 // ─────────────────────────────────────────────────────────
@@ -67,17 +68,20 @@ export interface UseSensorDataResult {
 interface SensorConnection {
   device: Device | null;
   subscription: Subscription | null;
+  smartIrrSubscription: Subscription | null;
+  disconnectSubscription: Subscription | null;
   metrics: SensorMetrics | null;
   status: ConnectionStatus;
   error: string | null;
   sensorDbId: number | null;
+  hasSmartIrrTx: boolean;
+  hasSmartIrrRx: boolean;
 }
 
 // ─────────────────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────────────────
 
-/** Read the latest metrics from SQLite, optionally filtered by sensor_id. */
 function readMetricsFromDb(sensorDbId?: number | null): SensorMetrics | null {
   try {
     const db = getDb();
@@ -88,7 +92,6 @@ function readMetricsFromDb(sensorDbId?: number | null): SensorMetrics | null {
         [sensorDbId],
       );
     }
-    // Fallback: try without sensor_id filter (for legacy/mock data with NULL sensor_id)
     if (!row) {
       row = db.getFirstSync<any>(
         'SELECT * FROM metrics ORDER BY created_at DESC LIMIT 1',
@@ -108,7 +111,6 @@ function readMetricsFromDb(sensorDbId?: number | null): SensorMetrics | null {
   }
 }
 
-/** Persist a BLE reading into SQLite with sensor_id. */
 function persistMetricsToDb(raw: BleRawSensorData, sensorDbId: number | null): void {
   try {
     const db = getDb();
@@ -132,18 +134,15 @@ function persistMetricsToDb(raw: BleRawSensorData, sensorDbId: number | null): v
   }
 }
 
-/** Register or find a sensor in the SQLite `sensors` table. Returns the DB id. */
 function ensureSensorInDb(deviceId: string, name: string): number | null {
   try {
     const db = getDb();
-    // Try to find existing
     const existing = db.getFirstSync<any>(
       'SELECT id FROM sensors WHERE mac_address = ?',
       [deviceId],
     );
     if (existing) return existing.id;
 
-    // Insert new
     const result = db.runSync(
       'INSERT INTO sensors (name, mac_address) VALUES (?, ?)',
       [name, deviceId],
@@ -155,11 +154,13 @@ function ensureSensorInDb(deviceId: string, name: string): number | null {
   }
 }
 
-/** Request BLE-related permissions on Android. */
+/** Request BLE-related permissions on Android 12+ (API >= 31) and legacy Android (< 31). */
 async function requestBlePermissions(): Promise<boolean> {
   if (Platform.OS !== 'android') return true;
 
-  if ((ExpoDevice.platformApiLevel ?? -1) < 31) {
+  const apiLevel = ExpoDevice.platformApiLevel ?? (Number(Platform.Version) || 0);
+
+  if (apiLevel < 31) {
     const granted = await PermissionsAndroid.request(
       PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION,
     );
@@ -179,7 +180,6 @@ async function requestBlePermissions(): Promise<boolean> {
   );
 }
 
-/** Parse base64 BLE characteristic value into BleRawSensorData. */
 function parseBleValue(base64Value: string | null): BleRawSensorData | null {
   if (!base64Value) return null;
   try {
@@ -194,24 +194,52 @@ function parseBleValue(base64Value: string | null): BleRawSensorData | null {
       typeof data.battery_panel !== 'number' ||
       typeof data.battery_system !== 'number'
     ) {
-      console.warn('[useSensorData] Invalid sensor payload shape:', data);
       return null;
     }
 
     return data;
-  } catch (err) {
-    console.warn('[useSensorData] Failed to parse BLE value:', err);
+  } catch {
     return null;
   }
 }
 
-// ── AsyncStorage persistence ─────────────────────────
+function mapSmartIrrJsonToMetrics(
+  telemetry: SmartIrrTelemetry,
+  previous: SensorMetrics | null,
+): SensorMetrics | null {
+  if (telemetry.h == null && telemetry.ts == null && telemetry.v == null) return null;
+  const humidity =
+    telemetry.h != null && Number.isFinite(telemetry.h)
+      ? Math.round(telemetry.h)
+      : (previous?.humidity ?? 0);
+  const temp =
+    telemetry.ts != null && Number.isFinite(telemetry.ts)
+      ? Number(telemetry.ts.toFixed(1))
+      : (telemetry.te != null && Number.isFinite(telemetry.te)
+          ? Number(telemetry.te.toFixed(1))
+          : (previous?.temp ?? 0));
+  const batPct =
+    telemetry.v != null && Number.isFinite(telemetry.v)
+      ? Math.max(0, Math.min(100, Math.round(((telemetry.v - 11.8) / (14.2 - 11.8)) * 100)))
+      : (previous?.batSys ?? 0);
+
+  return {
+    hydration: humidity,
+    light: previous?.light ?? 0,
+    temp,
+    humidity,
+    batPanel: previous?.batPanel ?? batPct,
+    batSys: batPct,
+  };
+}
 
 async function loadSavedSensors(): Promise<SavedSensorInfo[]> {
   try {
     const json = await AsyncStorage.getItem(STORAGE_KEY_CONNECTED_SENSORS);
     if (json) return JSON.parse(json) as SavedSensorInfo[];
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
   return [];
 }
 
@@ -219,7 +247,6 @@ async function saveSensors(sensors: SavedSensorInfo[]): Promise<void> {
   await AsyncStorage.setItem(STORAGE_KEY_CONNECTED_SENSORS, JSON.stringify(sensors));
 }
 
-/** Migrate from legacy single-sensor keys to multi-sensor format. */
 async function migrateLegacyKeys(): Promise<SavedSensorInfo | null> {
   try {
     const legacyId = await AsyncStorage.getItem(STORAGE_KEY_CONNECTED_DEVICE_ID);
@@ -233,13 +260,11 @@ async function migrateLegacyKeys(): Promise<SavedSensorInfo | null> {
       sensorDbId: null,
     };
 
-    // Clean up legacy keys
     await AsyncStorage.multiRemove([
       STORAGE_KEY_CONNECTED_DEVICE_ID,
       STORAGE_KEY_CONNECTED_DEVICE_NAME,
     ]);
 
-    console.log('[useSensorData] Migrated legacy sensor:', migrated);
     return migrated;
   } catch {
     return null;
@@ -257,9 +282,47 @@ export function useSensorData(): UseSensorDataResult {
   const [isMockData, setIsMockData] = useState(true);
 
   const connectionsRef = useRef<Map<string, SensorConnection>>(new Map());
+  const savedSensorsRef = useRef<SavedSensorInfo[]>([]);
+  const activeSensorIdRef = useRef<string | null>(null);
+  const isMockDataRef = useRef(true);
   const isMountedRef = useRef(true);
 
-  // ── Utility: update a single sensor's state ────────
+  const manualDisconnectIdsRef = useRef<Set<string>>(new Set());
+  const reconnectTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const reconnectAttemptRef = useRef<Map<string, number>>(new Map());
+  const lastMetricsEmitAtRef = useRef<Map<string, number>>(new Map());
+
+  const smartIrrListenersRef = useRef<Set<(line: string) => void>>(new Set());
+  const writeQueueRef = useRef<Promise<void>>(Promise.resolve());
+
+  useEffect(() => {
+    savedSensorsRef.current = savedSensors;
+  }, [savedSensors]);
+
+  useEffect(() => {
+    activeSensorIdRef.current = activeSensorId;
+  }, [activeSensorId]);
+
+  useEffect(() => {
+    isMockDataRef.current = isMockData;
+  }, [isMockData]);
+
+  const clearReconnectTimer = useCallback((deviceId: string) => {
+    const existing = reconnectTimersRef.current.get(deviceId);
+    if (existing) {
+      clearTimeout(existing);
+      reconnectTimersRef.current.delete(deviceId);
+    }
+  }, []);
+
+  const cleanupDeviceSubscriptions = useCallback((deviceId: string) => {
+    const prev = connectionsRef.current.get(deviceId);
+    if (!prev) return;
+    prev.subscription?.remove();
+    prev.smartIrrSubscription?.remove();
+    prev.disconnectSubscription?.remove();
+  }, []);
+
   const updateSensor = useCallback((deviceId: string, update: Partial<SensorConnection>) => {
     if (!isMountedRef.current) return;
 
@@ -267,172 +330,302 @@ export function useSensorData(): UseSensorDataResult {
       ...(connectionsRef.current.get(deviceId) || {
         device: null,
         subscription: null,
+        smartIrrSubscription: null,
+        disconnectSubscription: null,
         metrics: null,
         status: 'disconnected' as ConnectionStatus,
         error: null,
         sensorDbId: null,
+        hasSmartIrrTx: false,
+        hasSmartIrrRx: false,
       }),
       ...update,
     });
 
-    // Trigger React re-render with a new Map instance
     setSensors(new Map(connectionsRef.current));
   }, []);
 
-  // ── Connect to a single BLE sensor ─────────────────
-  const connectSingle = useCallback(async (info: SavedSensorInfo): Promise<void> => {
-    if (!isMountedRef.current) return;
+  const connectSingleRef = useRef<((info: SavedSensorInfo, attempt?: number) => Promise<void>) | null>(
+    null,
+  );
 
-    const { deviceId, name } = info;
-    let sensorDbId = info.sensorDbId;
+  const scheduleReconnect = useCallback(
+    (info: SavedSensorInfo) => {
+      if (!isMountedRef.current || isMockDataRef.current) return;
+      if (manualDisconnectIdsRef.current.has(info.deviceId)) return;
+      if (!savedSensorsRef.current.some((s) => s.deviceId === info.deviceId)) return;
 
-    // Register in SQLite if not already
-    if (sensorDbId == null) {
-      sensorDbId = ensureSensorInDb(deviceId, name);
-      // Update saved info with DB id
-      if (sensorDbId != null) {
-        info.sensorDbId = sensorDbId;
-      }
-    }
-
-    updateSensor(deviceId, {
-      status: 'connecting',
-      error: null,
-      sensorDbId,
-    });
-
-    try {
-      const hasPerms = await requestBlePermissions();
-      if (!hasPerms) throw new Error('Permisos de Bluetooth denegados');
-
-      // Check if already connected
-      const isConnected = await bleManager.isDeviceConnected(deviceId);
-      let device: Device;
-
-      if (isConnected) {
-        const devices = await bleManager.devices([deviceId]);
-        device = devices[0];
-      } else {
-        device = await bleManager.connectToDevice(deviceId, { requestMTU: 256 });
+      const nextAttempt = (reconnectAttemptRef.current.get(info.deviceId) ?? 0) + 1;
+      if (nextAttempt > RECONNECT_MAX_ATTEMPTS) {
+        reconnectAttemptRef.current.delete(info.deviceId);
+        updateSensor(info.deviceId, {
+          status: 'disconnected',
+          error: 'Conexión perdida. Reintenta manualmente.',
+          hasSmartIrrTx: false,
+          hasSmartIrrRx: false,
+        });
+        return;
       }
 
-      await device.discoverAllServicesAndCharacteristics();
+      reconnectAttemptRef.current.set(info.deviceId, nextAttempt);
+      clearReconnectTimer(info.deviceId);
 
-      // Clean up previous subscription for this sensor
-      const prev = connectionsRef.current.get(deviceId);
-      if (prev?.subscription) {
-        prev.subscription.remove();
+      const delayMs = RECONNECT_BASE_DELAY_MS * nextAttempt;
+      updateSensor(info.deviceId, {
+        status: 'connecting',
+        error: `Reintentando conexión (${nextAttempt}/${RECONNECT_MAX_ATTEMPTS})…`,
+        hasSmartIrrTx: false,
+        hasSmartIrrRx: false,
+      });
+
+      const timer = setTimeout(() => {
+        reconnectTimersRef.current.delete(info.deviceId);
+        if (!isMountedRef.current || isMockDataRef.current) return;
+        if (manualDisconnectIdsRef.current.has(info.deviceId)) return;
+        void connectSingleRef.current?.(info, nextAttempt);
+      }, delayMs);
+
+      reconnectTimersRef.current.set(info.deviceId, timer);
+    },
+    [clearReconnectTimer, updateSensor],
+  );
+
+  const connectSingle = useCallback(
+    async (info: SavedSensorInfo, attempt = 0): Promise<void> => {
+      if (!isMountedRef.current) return;
+
+      const { deviceId, name } = info;
+      manualDisconnectIdsRef.current.delete(deviceId);
+      clearReconnectTimer(deviceId);
+
+      let sensorDbId = info.sensorDbId;
+      if (sensorDbId == null) {
+        sensorDbId = ensureSensorInDb(deviceId, name);
+        if (sensorDbId != null) {
+          info.sensorDbId = sensorDbId;
+        }
       }
 
-      // Subscribe to NOTIFY
-      const subscription = device.monitorCharacteristicForService(
-        SENSOR_SERVICE_UUID,
-        SENSOR_METRICS_CHARACTERISTIC_UUID,
-        (err, characteristic) => {
-          if (err) {
-            console.warn(`[Sensor ${name}] Monitor error:`, err.message);
-            if (err.message?.includes('disconnected') || err.errorCode === 205) {
-              if (isMountedRef.current) {
-                const fallback = readMetricsFromDb(sensorDbId);
-                updateSensor(deviceId, {
-                  status: 'disconnected',
-                  error: 'Sensor desconectado.',
-                  metrics: fallback,
-                  subscription: null,
-                });
-              }
-            }
-            return;
-          }
+      updateSensor(deviceId, {
+        status: 'connecting',
+        error: attempt > 0 ? `Reintentando conexión (${attempt}/${RECONNECT_MAX_ATTEMPTS})…` : null,
+        sensorDbId,
+      });
 
-          if (characteristic?.value && isMountedRef.current) {
-            const raw = parseBleValue(characteristic.value);
-            if (raw) {
-              const transformed = mapRawToMetrics(raw);
-              updateSensor(deviceId, { metrics: transformed });
-              setIsMockData(false);
-              persistMetricsToDb(raw, sensorDbId);
-            }
-          }
-        },
-      );
-
-      // Initial read attempt
       try {
-        const initialRead = await device.readCharacteristicForService(
-          SENSOR_SERVICE_UUID,
-          SENSOR_METRICS_CHARACTERISTIC_UUID,
-        );
-        if (initialRead?.value) {
-          const raw = parseBleValue(initialRead.value);
-          if (raw) {
-            const transformed = mapRawToMetrics(raw);
-            updateSensor(deviceId, { metrics: transformed });
-            setIsMockData(false);
-            persistMetricsToDb(raw, sensorDbId);
+        const hasPerms = await requestBlePermissions();
+        if (!hasPerms) throw new Error('Permisos de Bluetooth denegados');
+
+        const isConnected = await bleManager.isDeviceConnected(deviceId);
+        let device: Device;
+
+        if (isConnected) {
+          const devices = await bleManager.devices([deviceId]);
+          device = devices[0];
+          if (!device) {
+            device = await bleManager.connectToDevice(deviceId, { requestMTU: 256 });
+          }
+        } else {
+          try {
+            device = await bleManager.connectToDevice(deviceId, { requestMTU: 256 });
+          } catch {
+            device = await bleManager.connectToDevice(deviceId);
           }
         }
-      } catch {
-        console.log(`[Sensor ${name}] Initial read skipped (notify-only)`);
-      }
 
-      if (isMountedRef.current) {
-        updateSensor(deviceId, {
-          device,
-          subscription,
-          status: 'connected',
-          error: null,
-          sensorDbId,
-        });
-      }
+        await device.discoverAllServicesAndCharacteristics();
+        cleanupDeviceSubscriptions(deviceId);
 
-      // Listen for unexpected disconnection
-      bleManager.onDeviceDisconnected(deviceId, () => {
-        if (isMountedRef.current) {
-          const conn = connectionsRef.current.get(deviceId);
-          if (conn?.subscription) conn.subscription.remove();
+        const services = await device.services();
+        const hasLegacyGardenService = services.some(
+          (svc) => svc.uuid.toUpperCase() === SENSOR_SERVICE_UUID.toUpperCase(),
+        );
+        const hasSmartIrrService = services.some(
+          (svc) => svc.uuid.toUpperCase() === SMARTIRR_SERVICE_UUID.toUpperCase(),
+        );
+
+        let legacySubscription: Subscription | null = null;
+        if (hasLegacyGardenService) {
+          legacySubscription = device.monitorCharacteristicForService(
+            SENSOR_SERVICE_UUID,
+            SENSOR_METRICS_CHARACTERISTIC_UUID,
+            (err, characteristic) => {
+              if (err) {
+                if (err.message?.includes('disconnected') || err.errorCode === 205) {
+                  if (isMountedRef.current) {
+                    const fallback = readMetricsFromDb(sensorDbId);
+                    updateSensor(deviceId, {
+                      status: 'disconnected',
+                      error: 'Sensor desconectado.',
+                      metrics: fallback,
+                      subscription: null,
+                    });
+                  }
+                }
+                return;
+              }
+
+              if (characteristic?.value && isMountedRef.current) {
+                const raw = parseBleValue(characteristic.value);
+                if (raw) {
+                  const now = Date.now();
+                  const lastEmit = lastMetricsEmitAtRef.current.get(deviceId) ?? 0;
+                  if (now - lastEmit >= METRICS_THROTTLE_MS) {
+                    lastMetricsEmitAtRef.current.set(deviceId, now);
+                    const transformed = mapRawToMetrics(raw);
+                    updateSensor(deviceId, { metrics: transformed });
+                    setIsMockData(false);
+                    persistMetricsToDb(raw, sensorDbId);
+                  }
+                }
+              }
+            },
+          );
+
+          try {
+            const initialRead = await device.readCharacteristicForService(
+              SENSOR_SERVICE_UUID,
+              SENSOR_METRICS_CHARACTERISTIC_UUID,
+            );
+            if (initialRead?.value) {
+              const raw = parseBleValue(initialRead.value);
+              if (raw) {
+                const transformed = mapRawToMetrics(raw);
+                updateSensor(deviceId, { metrics: transformed });
+                setIsMockData(false);
+                persistMetricsToDb(raw, sensorDbId);
+              }
+            }
+          } catch {
+            // Notify-only characteristic
+          }
+        }
+
+        let smartIrrSubscription: Subscription | null = null;
+        let hasSmartIrrTx = false;
+        let hasSmartIrrRx = false;
+
+        if (hasSmartIrrService) {
+          const chars = await device.characteristicsForService(SMARTIRR_SERVICE_UUID);
+          hasSmartIrrTx = chars.some(
+            (c) => c.uuid.toUpperCase() === SMARTIRR_TX_CHARACTERISTIC_UUID.toUpperCase(),
+          );
+          hasSmartIrrRx = chars.some(
+            (c) => c.uuid.toUpperCase() === SMARTIRR_RX_CHARACTERISTIC_UUID.toUpperCase(),
+          );
+
+          if (hasSmartIrrTx) {
+            const lineDecoder = createBleLineStreamDecoder(4000);
+            smartIrrSubscription = device.monitorCharacteristicForService(
+              SMARTIRR_SERVICE_UUID,
+              SMARTIRR_TX_CHARACTERISTIC_UUID,
+              (err, char) => {
+                if (err || !char?.value || !isMountedRef.current) return;
+                const lines = lineDecoder.pushBase64(char.value);
+                for (const line of lines) {
+                  smartIrrListenersRef.current.forEach((listener) => {
+                    try {
+                      listener(line);
+                    } catch {
+                      // Isolate listener errors
+                    }
+                  });
+
+                  if (!hasLegacyGardenService && line.startsWith('{')) {
+                    try {
+                      const now = Date.now();
+                      const lastEmit = lastMetricsEmitAtRef.current.get(deviceId) ?? 0;
+                      if (now - lastEmit >= METRICS_THROTTLE_MS) {
+                        const parsed = JSON.parse(line) as SmartIrrTelemetry;
+                        const prevMetrics = connectionsRef.current.get(deviceId)?.metrics ?? null;
+                        const mapped = mapSmartIrrJsonToMetrics(parsed, prevMetrics);
+                        if (mapped) {
+                          lastMetricsEmitAtRef.current.set(deviceId, now);
+                          updateSensor(deviceId, { metrics: mapped });
+                        }
+                      }
+                    } catch {
+                      // Ignore malformed JSON chunk
+                    }
+                  }
+                }
+              },
+            );
+          }
+        }
+
+        const disconnectSubscription = bleManager.onDeviceDisconnected(deviceId, () => {
+          if (!isMountedRef.current) return;
+          cleanupDeviceSubscriptions(deviceId);
           const fallback = readMetricsFromDb(sensorDbId);
           updateSensor(deviceId, {
             device: null,
             subscription: null,
+            smartIrrSubscription: null,
+            disconnectSubscription: null,
             status: 'disconnected',
             error: 'Sensor desconectado inesperadamente.',
             metrics: fallback,
+            hasSmartIrrTx: false,
+            hasSmartIrrRx: false,
+          });
+          scheduleReconnect(info);
+        });
+
+        reconnectAttemptRef.current.delete(deviceId);
+
+        if (isMountedRef.current) {
+          updateSensor(deviceId, {
+            device,
+            subscription: legacySubscription,
+            smartIrrSubscription,
+            disconnectSubscription,
+            status: 'connected',
+            error: null,
+            sensorDbId,
+            hasSmartIrrTx,
+            hasSmartIrrRx,
           });
         }
-      });
-
-    } catch (err: any) {
-      console.warn(`[Sensor ${name}] Connection failed:`, err);
-      if (isMountedRef.current) {
+      } catch (err: any) {
+        if (!isMountedRef.current) return;
         const fallback = readMetricsFromDb(sensorDbId);
         updateSensor(deviceId, {
-          status: 'error',
+          status: attempt > 0 && attempt < RECONNECT_MAX_ATTEMPTS ? 'connecting' : 'error',
           error: err?.message || 'Error al conectar',
           metrics: fallback,
           sensorDbId,
+          hasSmartIrrTx: false,
+          hasSmartIrrRx: false,
         });
+        if (attempt > 0 && attempt < RECONNECT_MAX_ATTEMPTS) {
+          scheduleReconnect(info);
+        }
       }
-    }
-  }, [updateSensor]);
+    },
+    [cleanupDeviceSubscriptions, clearReconnectTimer, scheduleReconnect, updateSensor],
+  );
 
-  // ── Load mock data ─────────────────────────────────
+  useEffect(() => {
+    connectSingleRef.current = connectSingle;
+  }, [connectSingle]);
+
   const loadMockData = useCallback(() => {
     setIsMockData(true);
-    // Set all sensors to mock mode
     connectionsRef.current.forEach((conn, deviceId) => {
+      clearReconnectTimer(deviceId);
       const fallback = readMetricsFromDb(conn.sensorDbId);
       updateSensor(deviceId, {
         status: 'mock_mode',
         error: null,
         metrics: fallback,
+        hasSmartIrrTx: false,
+        hasSmartIrrRx: false,
       });
     });
-    // If no sensors exist, dashboard metric cards continue to use their demo values.
     setSensors(new Map(connectionsRef.current));
-  }, [updateSensor]);
+  }, [clearReconnectTimer, updateSensor]);
 
-  // ── Initialize: load saved sensors + migrate legacy ──
   useEffect(() => {
     isMountedRef.current = true;
 
@@ -440,9 +633,7 @@ export function useSensorData(): UseSensorDataResult {
       try {
         const useMock = await AsyncStorage.getItem(STORAGE_KEY_USE_MOCK_DATA);
 
-        // 1. Load saved sensors (or migrate from legacy)
         let saved = await loadSavedSensors();
-
         if (saved.length === 0) {
           const migrated = await migrateLegacyKeys();
           if (migrated) {
@@ -452,31 +643,34 @@ export function useSensorData(): UseSensorDataResult {
         }
 
         setSavedSensors(saved);
+        savedSensorsRef.current = saved;
 
-        // 2. Load active sensor ID
         let activeId = await AsyncStorage.getItem(STORAGE_KEY_ACTIVE_SENSOR_ID);
         if (!activeId && saved.length > 0) {
           activeId = saved[0].deviceId;
           await AsyncStorage.setItem(STORAGE_KEY_ACTIVE_SENSOR_ID, activeId);
         }
         setActiveSensorIdState(activeId);
+        activeSensorIdRef.current = activeId;
 
-        // 3. Initialize connection map with saved sensors (disconnected state)
         saved.forEach((s) => {
           const dbId = s.sensorDbId ?? ensureSensorInDb(s.deviceId, s.name);
           s.sensorDbId = dbId;
           connectionsRef.current.set(s.deviceId, {
             device: null,
             subscription: null,
+            smartIrrSubscription: null,
+            disconnectSubscription: null,
             metrics: readMetricsFromDb(dbId),
             status: 'disconnected',
             error: null,
             sensorDbId: dbId,
+            hasSmartIrrTx: false,
+            hasSmartIrrRx: false,
           });
         });
         setSensors(new Map(connectionsRef.current));
 
-        // 4. If mock mode, don't connect BLE
         if (useMock !== 'false') {
           saved.forEach((s) => {
             updateSensor(s.deviceId, { status: 'mock_mode' });
@@ -485,11 +679,8 @@ export function useSensorData(): UseSensorDataResult {
           return;
         }
 
-        // 5. Connect all saved sensors
         setIsMockData(false);
         await Promise.allSettled(saved.map((s) => connectSingle(s)));
-
-        // Persist any sensorDbId updates from registration
         await saveSensors(saved);
       } catch (err) {
         console.warn('[useSensorData] Init error:', err);
@@ -499,110 +690,176 @@ export function useSensorData(): UseSensorDataResult {
 
     return () => {
       isMountedRef.current = false;
-      // Cleanup all subscriptions
-      connectionsRef.current.forEach((conn) => {
-        if (conn.subscription) conn.subscription.remove();
+      reconnectTimersRef.current.forEach((timer) => clearTimeout(timer));
+      reconnectTimersRef.current.clear();
+      connectionsRef.current.forEach((_, deviceId) => {
+        cleanupDeviceSubscriptions(deviceId);
       });
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // ── Public: set active sensor ──────────────────────
   const setActiveSensor = useCallback(async (deviceId: string) => {
     setActiveSensorIdState(deviceId);
+    activeSensorIdRef.current = deviceId;
     await AsyncStorage.setItem(STORAGE_KEY_ACTIVE_SENSOR_ID, deviceId);
   }, []);
 
-  // ── Public: add a new sensor ───────────────────────
-  const addSensor = useCallback(async (deviceId: string, name: string) => {
-    const sensorDbId = ensureSensorInDb(deviceId, name);
-    const newInfo: SavedSensorInfo = { deviceId, name, sensorDbId };
+  const addSensor = useCallback(
+    async (deviceId: string, name: string) => {
+      const sensorDbId = ensureSensorInDb(deviceId, name);
+      const newInfo: SavedSensorInfo = { deviceId, name, sensorDbId };
 
-    // Add to saved list (avoid duplicates)
-    const updated = [...savedSensors.filter((s) => s.deviceId !== deviceId), newInfo];
-    setSavedSensors(updated);
-    await saveSensors(updated);
+      const updated = [...savedSensorsRef.current.filter((s) => s.deviceId !== deviceId), newInfo];
+      setSavedSensors(updated);
+      savedSensorsRef.current = updated;
+      await saveSensors(updated);
 
-    // If this is the first sensor, make it active
-    if (updated.length === 1 || !activeSensorId) {
-      await setActiveSensor(deviceId);
-    }
-
-    // Disable mock mode
-    await AsyncStorage.setItem(STORAGE_KEY_USE_MOCK_DATA, 'false');
-    setIsMockData(false);
-
-    // Connect
-    await connectSingle(newInfo);
-  }, [savedSensors, activeSensorId, connectSingle, setActiveSensor]);
-
-  // ── Public: remove a sensor ────────────────────────
-  const removeSensor = useCallback(async (deviceId: string) => {
-    // Disconnect BLE
-    const conn = connectionsRef.current.get(deviceId);
-    if (conn?.subscription) conn.subscription.remove();
-    if (conn?.device) {
-      try { await bleManager.cancelDeviceConnection(deviceId); } catch { /* ignore */ }
-    }
-    connectionsRef.current.delete(deviceId);
-    setSensors(new Map(connectionsRef.current));
-
-    // Remove from saved list
-    const updated = savedSensors.filter((s) => s.deviceId !== deviceId);
-    setSavedSensors(updated);
-    await saveSensors(updated);
-
-    // If we removed the active sensor, switch to the first remaining (or null)
-    if (activeSensorId === deviceId) {
-      const newActive = updated.length > 0 ? updated[0].deviceId : null;
-      setActiveSensorIdState(newActive);
-      if (newActive) {
-        await AsyncStorage.setItem(STORAGE_KEY_ACTIVE_SENSOR_ID, newActive);
-      } else {
-        await AsyncStorage.removeItem(STORAGE_KEY_ACTIVE_SENSOR_ID);
+      if (updated.length === 1 || !activeSensorIdRef.current) {
+        await setActiveSensor(deviceId);
       }
-    }
 
-    // If no sensors left, switch to mock mode
-    if (updated.length === 0) {
-      await AsyncStorage.setItem(STORAGE_KEY_USE_MOCK_DATA, 'true');
-      setIsMockData(true);
-    }
-  }, [savedSensors, activeSensorId]);
+      await AsyncStorage.setItem(STORAGE_KEY_USE_MOCK_DATA, 'false');
+      setIsMockData(false);
+      isMockDataRef.current = false;
 
-  // ── Public: reconnect all ──────────────────────────
+      await connectSingle(newInfo);
+    },
+    [connectSingle, setActiveSensor],
+  );
+
+  const removeSensor = useCallback(
+    async (deviceId: string) => {
+      manualDisconnectIdsRef.current.add(deviceId);
+      clearReconnectTimer(deviceId);
+      reconnectAttemptRef.current.delete(deviceId);
+
+      const conn = connectionsRef.current.get(deviceId);
+      cleanupDeviceSubscriptions(deviceId);
+      if (conn?.device) {
+        try {
+          await bleManager.cancelDeviceConnection(deviceId);
+        } catch {
+          /* ignore */
+        }
+      }
+      connectionsRef.current.delete(deviceId);
+      setSensors(new Map(connectionsRef.current));
+
+      const updated = savedSensorsRef.current.filter((s) => s.deviceId !== deviceId);
+      setSavedSensors(updated);
+      savedSensorsRef.current = updated;
+      await saveSensors(updated);
+
+      if (activeSensorIdRef.current === deviceId) {
+        const newActive = updated.length > 0 ? updated[0].deviceId : null;
+        setActiveSensorIdState(newActive);
+        activeSensorIdRef.current = newActive;
+        if (newActive) {
+          await AsyncStorage.setItem(STORAGE_KEY_ACTIVE_SENSOR_ID, newActive);
+        } else {
+          await AsyncStorage.removeItem(STORAGE_KEY_ACTIVE_SENSOR_ID);
+        }
+      }
+
+      if (updated.length === 0) {
+        await AsyncStorage.setItem(STORAGE_KEY_USE_MOCK_DATA, 'true');
+        setIsMockData(true);
+        isMockDataRef.current = true;
+      }
+    },
+    [cleanupDeviceSubscriptions, clearReconnectTimer],
+  );
+
   const reconnect = useCallback(async () => {
-    // Cleanup all existing subscriptions
-    connectionsRef.current.forEach((conn) => {
-      if (conn.subscription) conn.subscription.remove();
+    savedSensorsRef.current.forEach((s) => {
+      clearReconnectTimer(s.deviceId);
+      reconnectAttemptRef.current.delete(s.deviceId);
+      cleanupDeviceSubscriptions(s.deviceId);
+    });
+    await Promise.allSettled(savedSensorsRef.current.map((s) => connectSingle(s)));
+  }, [cleanupDeviceSubscriptions, clearReconnectTimer, connectSingle]);
+
+  const setMockMode = useCallback(
+    async (useMock: boolean) => {
+      await AsyncStorage.setItem(STORAGE_KEY_USE_MOCK_DATA, useMock ? 'true' : 'false');
+
+      if (useMock) {
+        isMockDataRef.current = true;
+        connectionsRef.current.forEach((conn, deviceId) => {
+          manualDisconnectIdsRef.current.add(deviceId);
+          clearReconnectTimer(deviceId);
+          reconnectAttemptRef.current.delete(deviceId);
+          cleanupDeviceSubscriptions(deviceId);
+          if (conn.device) {
+            bleManager.cancelDeviceConnection(deviceId).catch(() => {
+              /* ignore */
+            });
+          }
+        });
+        loadMockData();
+      } else {
+        setIsMockData(false);
+        isMockDataRef.current = false;
+        await Promise.allSettled(savedSensorsRef.current.map((s) => connectSingle(s)));
+      }
+    },
+    [cleanupDeviceSubscriptions, clearReconnectTimer, connectSingle, loadMockData],
+  );
+
+  const sendSmartIrrCommand = useCallback(async (command: string): Promise<void> => {
+    const deviceId = activeSensorIdRef.current;
+    const conn = deviceId ? connectionsRef.current.get(deviceId) : undefined;
+    if (
+      isMockDataRef.current ||
+      !deviceId ||
+      !conn ||
+      conn.status !== 'connected' ||
+      !conn.hasSmartIrrRx
+    ) {
+      throw new Error('SMARTIRR_NOT_CONNECTED');
+    }
+
+    const encodedBytes =
+      typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(command) : null;
+
+    const nextWrite = writeQueueRef.current.then(async () => {
+      if (!encodedBytes || encodedBytes.length <= BLE_WRITE_CHUNK_BYTES) {
+        await bleManager.writeCharacteristicWithResponseForDevice(
+          deviceId,
+          SMARTIRR_SERVICE_UUID,
+          SMARTIRR_RX_CHARACTERISTIC_UUID,
+          encodeUtf8ToBase64(command),
+        );
+        return;
+      }
+
+      // Fragment only if payload exceeds safe ATT write size
+      for (let offset = 0; offset < encodedBytes.length; offset += BLE_WRITE_CHUNK_BYTES) {
+        const slice = encodedBytes.subarray(offset, offset + BLE_WRITE_CHUNK_BYTES);
+        let chunkStr = '';
+        for (let i = 0; i < slice.length; i++) chunkStr += String.fromCharCode(slice[i]);
+        await bleManager.writeCharacteristicWithResponseForDevice(
+          deviceId,
+          SMARTIRR_SERVICE_UUID,
+          SMARTIRR_RX_CHARACTERISTIC_UUID,
+          globalThis.btoa(chunkStr),
+        );
+      }
     });
 
-    // Reconnect all saved sensors
-    await Promise.allSettled(savedSensors.map((s) => connectSingle(s)));
-  }, [savedSensors, connectSingle]);
+    writeQueueRef.current = nextWrite.catch(() => undefined);
+    await nextWrite;
+  }, []);
 
-  // ── Public: toggle mock mode ───────────────────────
-  const setMockMode = useCallback(async (useMock: boolean) => {
-    await AsyncStorage.setItem(STORAGE_KEY_USE_MOCK_DATA, useMock ? 'true' : 'false');
+  const subscribeSmartIrrLines = useCallback((listener: (line: string) => void) => {
+    smartIrrListenersRef.current.add(listener);
+    return () => {
+      smartIrrListenersRef.current.delete(listener);
+    };
+  }, []);
 
-    if (useMock) {
-      // Disconnect all BLE
-      connectionsRef.current.forEach((conn, deviceId) => {
-        if (conn.subscription) conn.subscription.remove();
-        if (conn.device) {
-          bleManager.cancelDeviceConnection(deviceId).catch(() => { /* ignore */ });
-        }
-      });
-      loadMockData();
-    } else {
-      setIsMockData(false);
-      await Promise.allSettled(savedSensors.map((s) => connectSingle(s)));
-    }
-  }, [loadMockData, savedSensors, connectSingle]);
-
-  // ── Derive active sensor state (retrocompat API) ───
   const activeConn = activeSensorId ? sensors.get(activeSensorId) : undefined;
 
-  // Derive overall connection status
   let overallStatus: ConnectionStatus = 'disconnected';
   if (isMockData) {
     overallStatus = 'mock_mode';
@@ -612,10 +869,15 @@ export function useSensorData(): UseSensorDataResult {
     overallStatus = 'disconnected';
   }
 
-  // Find active sensor name
   const activeSaved = savedSensors.find((s) => s.deviceId === activeSensorId);
+  const hasSmartIrrProtocol = Boolean(
+    !isMockData &&
+      activeConn &&
+      activeConn.status === 'connected' &&
+      activeConn.hasSmartIrrTx &&
+      activeConn.hasSmartIrrRx,
+  );
 
-  // Build allSensors array
   const allSensors: ConnectedSensor[] = savedSensors.map((saved) => {
     const conn = sensors.get(saved.deviceId);
     return {
@@ -629,7 +891,6 @@ export function useSensorData(): UseSensorDataResult {
   });
 
   return {
-    // Legacy single-sensor API (points to active sensor)
     metrics: activeConn?.metrics ?? null,
     connectionStatus: overallStatus,
     isMockData,
@@ -638,11 +899,14 @@ export function useSensorData(): UseSensorDataResult {
     reconnect,
     setMockMode,
 
-    // Multi-sensor API
     allSensors,
     activeSensorId,
     setActiveSensor,
     addSensor,
     removeSensor,
+
+    hasSmartIrrProtocol,
+    sendSmartIrrCommand,
+    subscribeSmartIrrLines,
   };
 }

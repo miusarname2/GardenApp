@@ -1,6 +1,7 @@
 export const SMARTIRR_SERVICE_UUID = '6e400001-5c1d-4a8a-9b1e-7a3d2f1c0a01';
 export const SMARTIRR_TX_CHARACTERISTIC_UUID = '6e400002-5c1d-4a8a-9b1e-7a3d2f1c0a01';
 export const SMARTIRR_RX_CHARACTERISTIC_UUID = '6e400003-5c1d-4a8a-9b1e-7a3d2f1c0a01';
+export const SMARTIRR_SCAN_NAME_PREFIX = 'SmartIrr';
 
 export const SMARTIRR_CSV_COLUMNS = [
   'seq',
@@ -119,6 +120,9 @@ export interface SmartIrrConfig {
   max: number; // Daily pump max (30-7200s)
   vi: string; // Auto window start HH:MM
   vf: string; // Auto window end HH:MM
+  log: number; // Periodic log interval (1-60 min)
+  den: number; // Dense log duration after irrigation (0-240 min)
+  ciclo: number; // Pump PWM duty cycle (5-100%)
   zona: number; // Timezone offset in minutes
 }
 
@@ -140,6 +144,9 @@ export const DEFAULT_SMARTIRR_CONFIG: SmartIrrConfig = {
   max: 900,
   vi: '06:00',
   vf: '18:00',
+  log: 5,
+  den: 60,
+  ciclo: 20,
   zona: -300,
 };
 
