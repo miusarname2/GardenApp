@@ -92,10 +92,25 @@ export interface AgentTurnInput {
   signal?: AbortSignal;
 }
 
+export interface PendingToolContinuation {
+  conversation: {
+    role: 'user' | 'assistant' | 'tool';
+    content?: string;
+    tool_calls?: { id: string; name: AgentToolName; arguments: Record<string, unknown> }[];
+    tool_call_id?: string;
+    name?: AgentToolName;
+  }[];
+  pendingCallId: string;
+  pendingToolName: HardwareToolName;
+  usedTools: AgentToolName[];
+  locale: SupportedLocale;
+}
+
 export interface AgentTurnResult {
   userTranscript?: string;
   assistantText: string;
   usedTools: AgentToolName[];
   pendingAction?: PendingHardwareAction;
-  errorCode?: 'NO_PROXY' | 'OFFLINE' | 'RATE_LIMIT' | 'BLOCKED' | 'UNKNOWN';
+  continuation?: PendingToolContinuation;
+  errorCode?: 'NO_PROXY' | 'OFFLINE' | 'RATE_LIMIT' | 'BLOCKED' | 'PAYLOAD_TOO_LARGE' | 'UNKNOWN';
 }

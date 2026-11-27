@@ -116,6 +116,16 @@ npm run lint       # Ejecuta ESLint
 
 La aplicación requiere permisos de Bluetooth para funcionar. En Android, solicita permisos automáticamente. Para iOS, asegúrate de configurar los permisos en `app.json`.
 
+### Asistente de IA opcional (Proxy FastAPI + EAS Build)
+
+El asistente de la pestaña **Manual** es una mejora opcional que requiere conexión a internet y un servidor proxy propio (carpeta `server/`):
+
+- **Variables de entorno en la app**:
+  - `EXPO_PUBLIC_AI_PROXY_URL`: URL HTTPS pública del servidor (p. ej. `https://tu-proxy.onrender.com`). Si no está definida, el asistente muestra el modo no disponible sin conexión y la app sigue funcionando con normalidad.
+  - `EXPO_PUBLIC_AI_PROXY_TOKEN`: token Bearer compartido con `APP_TOKEN` del servidor.
+- **Advertencia de seguridad**: cualquier variable `EXPO_PUBLIC_*` se incrusta en texto plano dentro del paquete JavaScript del APK/AAB compilado. Por tanto, **la clave de Google AI (`GEMINI_API_KEY`) nunca debe ponerse en variables `EXPO_PUBLIC_*`**: vive únicamente en el servidor (`server/.env`). El `EXPO_PUBLIC_AI_PROXY_TOKEN` actúa solo como una barrera ligera frente a peticiones casuales.
+- **EAS Build**: define `EXPO_PUBLIC_AI_PROXY_URL` y `EXPO_PUBLIC_AI_PROXY_TOKEN` en tus variables de entorno de EAS (`eas env:create` o en el perfil de `eas.json`) y recuerda que **tras cambiar o añadir variables `EXPO_PUBLIC_*` es obligatorio recompilar con `eas build`**, ya que se resuelven en tiempo de compilación del bundle.
+
 ### Temas y colores
 
 Los colores están definidos en `constants/theme.ts` siguiendo las guías de Material Design 3.

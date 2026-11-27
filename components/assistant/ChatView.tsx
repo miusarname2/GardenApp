@@ -23,7 +23,7 @@ import { useAgent } from '@/contexts/agent-context';
 import { useSensorContext } from '@/contexts/sensor-context';
 import { useTranslation } from '@/i18n';
 import { DAILY_TURN_LIMIT } from '@/services/agent/memory';
-import { getConfiguredProxyUrl } from '@/services/agent/transports/llm-proxy-transport';
+import { isAiProxyConfigured } from '@/services/agent/ai-proxy-client';
 import { speakAssistantText } from '@/services/agent/transports/live-session-transport';
 
 export function ChatView() {
@@ -48,7 +48,7 @@ export function ChatView() {
   const [attachedImageUri, setAttachedImageUri] = useState<string | null>(null);
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
 
-  const hasProxy = Boolean(getConfiguredProxyUrl());
+  const hasProxy = isAiProxyConfigured();
   const isControllerOffline = !isMockData && connectionStatus !== 'connected';
 
   useEffect(() => {
@@ -162,7 +162,7 @@ export function ChatView() {
       >
         {!hasProxy && (
           <View style={styles.warnBanner}>
-            <MaterialIcons name="vpn-key" size={18} color="#9a5c00" />
+            <MaterialIcons name="cloud-off" size={18} color="#9a5c00" />
             <ThemedText style={styles.warnBannerText}>
               {strings.assistant.errors.proxyNotConfigured}
             </ThemedText>
@@ -281,7 +281,7 @@ export function ChatView() {
           <ActionConfirmationCard
             action={pendingAction}
             onConfirm={() => void confirmPendingAction()}
-            onCancel={cancelPendingAction}
+            onCancel={() => void cancelPendingAction()}
           />
         )}
       </ScrollView>

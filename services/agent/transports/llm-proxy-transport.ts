@@ -1,147 +1,67 @@
-import type { AgentToolName, LlmFunctionDeclaration } from '../types';
+import {
+  AiProxyError,
+  getAiProxyBaseUrl,
+  postChatCompletion,
+  type AiProxyChatRequest,
+  type AiProxyChatResponse,
+} from '../ai-proxy-client';
 
-export interface GeminiPart {
-  text?: string;
-  thought?: boolean;
-  inline_data?: {
-    mime_type: string;
-    data: string;
-  };
-  functionCall?: {
-    name: AgentToolName;
-    args?: Record<string, unknown>;
-  };
-  functionResponse?: {
-    name: AgentToolName;
-    response: Record<string, unknown>;
-  };
-}
+export const getConfiguredProxyUrl = getAiProxyBaseUrl;
 
-export interface GeminiContent {
-  role: 'user' | 'model';
-  parts: GeminiPart[];
-}
-
-export interface LlmProxyRequest {
-  systemInstruction: {
-    parts: { text: string }[];
-  };
-  contents: GeminiContent[];
-  tools: {
-    functionDeclarations: LlmFunctionDeclaration[];
-  }[];
-  generationConfig: {
-    temperature: number;
-    maxOutputTokens: number;
-  };
-}
-
-export interface LlmProxyResponse {
-  text: string;
-  functionCalls: { name: AgentToolName; args: Record<string, unknown> }[];
-  rawModelContent: GeminiContent | null;
-}
-
-const REQUEST_TIMEOUT_MS = 45000;
-
-export function getConfiguredProxyUrl(): string | null {
-  const raw = process.env.EXPO_PUBLIC_AI_PROXY_URL?.trim();
-  if (!raw) return null;
-  if (!/^https?:\/\//i.test(raw)) return null;
-  return raw;
-}
+export type ProxyErrorCode =
+  | 'NO_PROXY'
+  | 'UNAUTHORIZED'
+  | 'RATE_LIMIT'
+  | 'PAYLOAD_TOO_LARGE'
+  | 'BLOCKED'
+  | 'OFFLINE'
+  | 'UNKNOWN';
 
 export class ProxyTransportError extends Error {
-  code: 'NO_PROXY' | 'RATE_LIMIT' | 'BLOCKED' | 'OFFLINE' | 'UNKNOWN';
+  code: ProxyErrorCode;
   status?: number;
 
-  constructor(
-    message: string,
-    code: ProxyTransportError['code'],
-    status?: number,
-  ) {
+  constructor(message: string, code: ProxyErrorCode, status?: number) {
     super(message);
     this.code = code;
     this.status = status;
   }
 }
 
-export async function callAssistantProxy(
-  request: LlmProxyRequest,
-  signal?: AbortSignal,
-): Promise<LlmProxyResponse> {
-  const proxyUrl = getConfiguredProxyUrl();
-  if (!proxyUrl) {
-    throw new ProxyTransportError('Missing EXPO_PUBLIC_AI_PROXY_URL', 'NO_PROXY');
+function mapAiProxyError(err: AiProxyError): ProxyTransportError {
+  switch (err.code) {
+    case 'NO_PROXY':
+      return new ProxyTransportError(err.message, 'NO_PROXY', err.status);
+    case 'UNAUTHORIZED':
+      return new ProxyTransportError(err.message, 'UNAUTHORIZED', err.status);
+    case 'RATE_LIMIT':
+      return new ProxyTransportError(err.message, 'RATE_LIMIT', err.status);
+    case 'PAYLOAD_TOO_LARGE':
+      return new ProxyTransportError(err.message, 'PAYLOAD_TOO_LARGE', err.status);
+    case 'BLOCKED':
+      return new ProxyTransportError(err.message, 'BLOCKED', err.status);
+    case 'TIMEOUT':
+    case 'UPSTREAM_ERROR':
+    case 'OFFLINE':
+      return new ProxyTransportError(err.message, 'OFFLINE', err.status);
+    default:
+      return new ProxyTransportError(err.message, 'UNKNOWN', err.status);
   }
+}
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-  const onExternalAbort = () => controller.abort();
-  signal?.addEventListener('abort', onExternalAbort);
-
+export async function callAssistantProxy(
+  request: AiProxyChatRequest,
+  signal?: AbortSignal,
+): Promise<AiProxyChatResponse> {
   try {
-    const response = await fetch(proxyUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(request),
-      signal: controller.signal,
-    });
-
-    const data = await response.json().catch(() => ({}));
-
-    if (!response.ok) {
-      const code =
-        response.status === 429 || response.status === 503
-          ? 'RATE_LIMIT'
-          : 'UNKNOWN';
-      throw new ProxyTransportError(
-        data?.error || `HTTP ${response.status}`,
-        code,
-        response.status,
-      );
+    return await postChatCompletion(request, signal);
+  } catch (err) {
+    if (err instanceof AiProxyError) {
+      throw mapAiProxyError(err);
     }
-
-    if (data?.promptFeedback?.blockReason) {
-      throw new ProxyTransportError(
-        String(data.promptFeedback.blockReason),
-        'BLOCKED',
-      );
-    }
-
-    const candidateContent = data?.candidates?.[0]?.content as GeminiContent | undefined;
-    const parts = Array.isArray(candidateContent?.parts) ? candidateContent.parts : [];
-
-    const text = parts
-      .filter((p) => !p.thought && typeof p.text === 'string')
-      .map((p) => p.text ?? '')
-      .join('')
-      .trim();
-
-    const functionCalls = parts
-      .filter((p): p is GeminiPart & { functionCall: NonNullable<GeminiPart['functionCall']> } =>
-        Boolean(p.functionCall?.name),
-      )
-      .map((p) => ({
-        name: p.functionCall.name,
-        args: p.functionCall.args ?? {},
-      }));
-
-    return {
-      text,
-      functionCalls,
-      rawModelContent: candidateContent ?? null,
-    };
-  } catch (err: any) {
-    if (err instanceof ProxyTransportError) throw err;
-    if (err?.name === 'AbortError') {
-      throw new ProxyTransportError('Request aborted or timed out', 'OFFLINE');
-    }
-    throw new ProxyTransportError(err?.message || 'Network request failed', 'OFFLINE');
-  } finally {
-    clearTimeout(timeout);
-    signal?.removeEventListener('abort', onExternalAbort);
+    throw new ProxyTransportError(
+      err instanceof Error ? err.message : 'Network request failed',
+      'OFFLINE',
+    );
   }
 }

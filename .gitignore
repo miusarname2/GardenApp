@@ -41,3 +41,8 @@ app-example
 # generated native folders
 /ios
 /android
+
+# AI proxy server local secrets & Python env
+server/.env
+server/.venv/
+__pycache__/

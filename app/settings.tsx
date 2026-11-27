@@ -30,6 +30,7 @@ import { bleManager } from '@/constants/ble';
 import { EcoColors } from '@/constants/theme';
 import { useSensorContext } from '@/contexts/sensor-context';
 import { useTranslation } from '@/i18n';
+import { isAiProxyConfigured } from '@/services/agent/ai-proxy-client';
 
 const PulseCircle = ({ delay = 0 }: { delay?: number }) => {
   const scale = useSharedValue(1);
@@ -239,6 +240,13 @@ export default function SettingsScreen() {
           </View>
           <MaterialIcons name="chevron-right" size={24} color={EcoColors.outline} />
         </TouchableOpacity>
+
+        <View style={[styles.statusRow, { marginBottom: 16 }]}>
+          <MaterialIcons name="auto-awesome" size={16} color={EcoColors.primary} />
+          <ThemedText style={styles.statusText}>
+            {`${strings.settings.aiModeLabel}: ${isAiProxyConfigured() ? strings.settings.aiModeAdvanced : strings.settings.aiModeLocal}`}
+          </ThemedText>
+        </View>
 
         <View style={styles.dataSourceSection}>
           <View style={styles.dataSourceHeader}>

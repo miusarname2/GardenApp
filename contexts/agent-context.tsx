@@ -4,7 +4,7 @@ import { useSensorContext } from '@/contexts/sensor-context';
 import { useSmartIrr } from '@/contexts/smartirr-context';
 import { useWidgetPreferences } from '@/contexts/widget-preferences-context';
 import { useTranslation } from '@/i18n';
-import { runAgentTurn } from '@/services/agent/core';
+import { continueAgentAfterHardwareAction, runAgentTurn } from '@/services/agent/core';
 import {
   clearAgentHistory,
   DAILY_TURN_LIMIT,
@@ -25,6 +25,7 @@ import type {
   AgentMessage,
   AgentToolName,
   PendingHardwareAction,
+  PendingToolContinuation,
 } from '@/services/agent/types';
 
 interface AgentContextValue {
@@ -46,7 +47,7 @@ interface AgentContextValue {
     onSpeechEnd?: () => void;
   }) => Promise<void>;
   confirmPendingAction: () => Promise<void>;
-  cancelPendingAction: () => void;
+  cancelPendingAction: () => Promise<void>;
   clearHistory: () => Promise<void>;
 }
 
@@ -82,6 +83,7 @@ export function AgentProvider({ children }: { children: React.ReactNode }) {
   }));
 
   const messagesRef = useRef<AgentMessage[]>([]);
+  const pendingContinuationRef = useRef<PendingToolContinuation | null>(null);
   useEffect(() => {
     messagesRef.current = messages;
   }, [messages]);
@@ -168,6 +170,8 @@ export function AgentProvider({ children }: { children: React.ReactNode }) {
       setErrorMessage(null);
       setIsProcessing(true);
       setActiveToolName(null);
+      pendingContinuationRef.current = null;
+      setPendingAction(null);
 
       const userMsg: AgentMessage = {
         id: `usr-${Date.now()}`,
@@ -198,6 +202,7 @@ export function AgentProvider({ children }: { children: React.ReactNode }) {
 
         if (result.pendingAction) {
           setPendingAction(result.pendingAction);
+          pendingContinuationRef.current = result.continuation ?? null;
         }
 
         const assistantMsg: AgentMessage = {
@@ -211,7 +216,11 @@ export function AgentProvider({ children }: { children: React.ReactNode }) {
         };
         appendMessages([assistantMsg]);
 
-        if (result.errorCode && result.errorCode !== 'NO_PROXY') {
+        if (
+          result.errorCode &&
+          result.errorCode !== 'NO_PROXY' &&
+          result.errorCode !== 'OFFLINE'
+        ) {
           setErrorMessage(result.assistantText);
         }
       } catch {
@@ -250,6 +259,8 @@ export function AgentProvider({ children }: { children: React.ReactNode }) {
       setErrorMessage(null);
       setIsProcessing(true);
       setActiveToolName(null);
+      pendingContinuationRef.current = null;
+      setPendingAction(null);
 
       const userLabel =
         params.promptText?.trim() ||
@@ -286,6 +297,7 @@ export function AgentProvider({ children }: { children: React.ReactNode }) {
 
         if (result.pendingAction) {
           setPendingAction(result.pendingAction);
+          pendingContinuationRef.current = result.continuation ?? null;
         }
 
         const assistantMsg: AgentMessage = {
@@ -319,39 +331,136 @@ export function AgentProvider({ children }: { children: React.ReactNode }) {
     if (!pendingAction || pendingAction.status !== 'pending') return;
 
     const executing: PendingHardwareAction = { ...pendingAction, status: 'executing' };
+    const continuation = pendingContinuationRef.current;
+    pendingContinuationRef.current = null;
     setPendingAction(executing);
 
     const result = await executeConfirmedHardwareAction(executing, bridge);
-    const completedMsg: AgentMessage = {
-      id: `sys-act-${Date.now()}`,
-      role: 'assistant',
-      text: result.ok
-        ? t('assistant.actions.executedSuccess', { result: result.message })
-        : t('assistant.actions.executedFailed', { error: result.message }),
-      source: 'chat',
-      createdAt: new Date().toISOString(),
-      isError: !result.ok,
-    };
-    appendMessages([completedMsg]);
+    const localResultText = result.ok
+      ? t('assistant.actions.executedSuccess', { result: result.message })
+      : t('assistant.actions.executedFailed', { error: result.message });
+
+    if (!continuation) {
+      appendMessages([
+        {
+          id: `sys-act-${Date.now()}`,
+          role: 'assistant',
+          text: localResultText,
+          source: 'chat',
+          createdAt: new Date().toISOString(),
+          isError: !result.ok,
+        },
+      ]);
+      setPendingAction(null);
+      return;
+    }
+
     setPendingAction(null);
+    setIsProcessing(true);
+    try {
+      const followUp = await continueAgentAfterHardwareAction({
+        continuation,
+        toolOutput: JSON.stringify({
+          status: result.ok ? 'executed' : 'failed',
+          result: result.message,
+        }),
+        bridge,
+        onToolActivity: (toolName) => setActiveToolName(toolName),
+      });
+
+      if (followUp.pendingAction) {
+        setPendingAction(followUp.pendingAction);
+        pendingContinuationRef.current = followUp.continuation ?? null;
+      }
+
+      appendMessages([
+        {
+          id: `sys-act-${Date.now()}`,
+          role: 'assistant',
+          text: followUp.errorCode ? localResultText : followUp.assistantText,
+          source: 'chat',
+          createdAt: new Date().toISOString(),
+          toolNames: followUp.usedTools.length > 0 ? followUp.usedTools : undefined,
+          isError: !result.ok,
+        },
+      ]);
+    } catch {
+      appendMessages([
+        {
+          id: `sys-act-${Date.now()}`,
+          role: 'assistant',
+          text: localResultText,
+          source: 'chat',
+          createdAt: new Date().toISOString(),
+          isError: !result.ok,
+        },
+      ]);
+    } finally {
+      setIsProcessing(false);
+      setActiveToolName(null);
+    }
   }, [appendMessages, bridge, pendingAction, t]);
 
-  const cancelPendingAction = useCallback(() => {
+  const cancelPendingAction = useCallback(async () => {
     if (!pendingAction) return;
-    const cancelledMsg: AgentMessage = {
-      id: `sys-cancel-${Date.now()}`,
-      role: 'assistant',
-      text: strings.assistant.actions.cancelledMessage,
-      source: 'chat',
-      createdAt: new Date().toISOString(),
-    };
-    appendMessages([cancelledMsg]);
+    const continuation = pendingContinuationRef.current;
+    pendingContinuationRef.current = null;
     setPendingAction(null);
-  }, [appendMessages, pendingAction, strings.assistant.actions.cancelledMessage]);
+
+    if (!continuation) {
+      appendMessages([
+        {
+          id: `sys-cancel-${Date.now()}`,
+          role: 'assistant',
+          text: strings.assistant.actions.cancelledMessage,
+          source: 'chat',
+          createdAt: new Date().toISOString(),
+        },
+      ]);
+      return;
+    }
+
+    setIsProcessing(true);
+    try {
+      const followUp = await continueAgentAfterHardwareAction({
+        continuation,
+        toolOutput: 'cancelada por el usuario',
+        bridge,
+        onToolActivity: (toolName) => setActiveToolName(toolName),
+      });
+
+      appendMessages([
+        {
+          id: `sys-cancel-${Date.now()}`,
+          role: 'assistant',
+          text: followUp.errorCode
+            ? strings.assistant.actions.cancelledMessage
+            : followUp.assistantText,
+          source: 'chat',
+          createdAt: new Date().toISOString(),
+          toolNames: followUp.usedTools.length > 0 ? followUp.usedTools : undefined,
+        },
+      ]);
+    } catch {
+      appendMessages([
+        {
+          id: `sys-cancel-${Date.now()}`,
+          role: 'assistant',
+          text: strings.assistant.actions.cancelledMessage,
+          source: 'chat',
+          createdAt: new Date().toISOString(),
+        },
+      ]);
+    } finally {
+      setIsProcessing(false);
+      setActiveToolName(null);
+    }
+  }, [appendMessages, bridge, pendingAction, strings.assistant.actions.cancelledMessage]);
 
   const clearHistory = useCallback(async () => {
     await stopAssistantSpeech();
     await clearAgentHistory();
+    pendingContinuationRef.current = null;
     messagesRef.current = [];
     setMessages([]);
     setPendingAction(null);
