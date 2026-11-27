@@ -7,8 +7,10 @@ import {
   StyleSheet,
   View,
 } from 'react-native';
+
 import { ThemedText } from '@/components/themed-text';
 import { WidgetItem } from '@/contexts/widget-preferences-context';
+import { useTranslation } from '@/i18n';
 
 interface WidgetActionSheetProps {
   visible: boolean;
@@ -37,7 +39,16 @@ export function WidgetActionSheet({
   onToggleSize,
   onRemove,
 }: WidgetActionSheetProps) {
+  const { t, strings } = useTranslation();
   const atLimit = activeWidgetCount >= maxWidgets;
+
+  const getWidgetTitle = (widget: WidgetItem) => {
+    const key = `widgets.titles.${widget.id}`;
+    const translated = t(key);
+    return translated === key ? widget.title : translated;
+  };
+
+  const selectedTitle = selectedWidget ? getWidgetTitle(selectedWidget) : null;
 
   return (
     <Modal
@@ -48,7 +59,11 @@ export function WidgetActionSheet({
       onRequestClose={onClose}
     >
       <View style={styles.overlay}>
-        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} accessibilityLabel="Cerrar" />
+        <Pressable
+          style={StyleSheet.absoluteFill}
+          onPress={onClose}
+          accessibilityLabel={strings.common.close}
+        />
         <View style={styles.sheet}>
           <View style={styles.handle} />
           <View style={styles.heading}>
@@ -61,15 +76,19 @@ export function WidgetActionSheet({
             </View>
             <View style={styles.headingText}>
               <ThemedText style={styles.title}>
-                {selectedWidget ? selectedWidget.title : 'Personalizar widgets'}
+                {selectedTitle ?? strings.widgets.actionSheet.titleManage}
               </ThemedText>
               <ThemedText style={styles.subtitle}>
                 {selectedWidget
-                  ? 'Elige una acción para este widget'
-                  : 'Añade información a tu pantalla'}
+                  ? strings.widgets.actionSheet.subtitleSingle
+                  : strings.widgets.actionSheet.subtitleManage}
               </ThemedText>
             </View>
-            <Pressable onPress={onClose} style={styles.closeButton} accessibilityLabel="Cerrar opciones">
+            <Pressable
+              onPress={onClose}
+              style={styles.closeButton}
+              accessibilityLabel={strings.widgets.actionSheet.closeOptionsA11y}
+            >
               <MaterialIcons name="close" size={22} color="#53614e" />
             </Pressable>
           </View>
@@ -93,12 +112,14 @@ export function WidgetActionSheet({
                 </View>
                 <View style={styles.actionText}>
                   <ThemedText style={styles.actionTitle}>
-                    {selectedWidget.size === 'large' ? 'Ver en formato compacto' : 'Dar más espacio'}
+                    {selectedWidget.size === 'large'
+                      ? strings.widgets.actionSheet.compactFormat
+                      : strings.widgets.actionSheet.wideFormat}
                   </ThemedText>
                   <ThemedText style={styles.actionSubtitle}>
                     {selectedWidget.size === 'large'
-                      ? 'Ocupa menos espacio en la pantalla'
-                      : 'Mostrar este widget en una tarjeta amplia'}
+                      ? strings.widgets.actionSheet.compactSubtitle
+                      : strings.widgets.actionSheet.wideSubtitle}
                   </ThemedText>
                 </View>
                 <MaterialIcons name="chevron-right" size={22} color="#899584" />
@@ -115,9 +136,11 @@ export function WidgetActionSheet({
                   <MaterialIcons name="visibility-off" size={21} color="#9b4038" />
                 </View>
                 <View style={styles.actionText}>
-                  <ThemedText style={[styles.actionTitle, styles.removeText]}>Quitar de la pantalla</ThemedText>
+                  <ThemedText style={[styles.actionTitle, styles.removeText]}>
+                    {strings.widgets.actionSheet.removeTitle}
+                  </ThemedText>
                   <ThemedText style={styles.actionSubtitle}>
-                    Puedes volver a añadirlo cuando quieras
+                    {strings.widgets.actionSheet.removeSubtitle}
                   </ThemedText>
                 </View>
                 <MaterialIcons name="chevron-right" size={22} color="#899584" />
@@ -126,91 +149,121 @@ export function WidgetActionSheet({
           ) : (
             <ScrollView style={styles.widgetList} showsVerticalScrollIndicator={false}>
               {activeWidgets.length > 0 && (
-                <ThemedText style={styles.sectionTitle}>En tu pantalla</ThemedText>
+                <ThemedText style={styles.sectionTitle}>
+                  {strings.widgets.actionSheet.onScreenSection}
+                </ThemedText>
               )}
-              {activeWidgets.map((widget, index) => (
-                <View key={widget.id} style={styles.widgetRow}>
-                  <View style={styles.actionIcon}>
-                    <MaterialIcons name="widgets" size={20} color="#206223" />
+              {activeWidgets.map((widget, index) => {
+                const title = getWidgetTitle(widget);
+                return (
+                  <View key={widget.id} style={styles.widgetRow}>
+                    <View style={styles.actionIcon}>
+                      <MaterialIcons name="widgets" size={20} color="#206223" />
+                    </View>
+                    <View style={styles.actionText}>
+                      <ThemedText style={styles.actionTitle} numberOfLines={1}>
+                        {title}
+                      </ThemedText>
+                      <ThemedText style={styles.actionSubtitle}>
+                        {widget.size === 'large'
+                          ? strings.widgets.actionSheet.formatWide
+                          : strings.widgets.actionSheet.formatCompact}
+                      </ThemedText>
+                    </View>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={t('widgets.actionSheet.moveUpA11y', { title })}
+                      accessibilityState={{ disabled: index === 0 }}
+                      disabled={index === 0}
+                      onPress={() => onMove(widget.id, 'up')}
+                      style={({ pressed }) => [
+                        styles.orderButton,
+                        pressed && styles.pressed,
+                        index === 0 && styles.disabledOrderButton,
+                      ]}
+                    >
+                      <MaterialIcons
+                        name="keyboard-arrow-up"
+                        size={25}
+                        color={index === 0 ? '#aab2a4' : '#385832'}
+                      />
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={t('widgets.actionSheet.moveDownA11y', { title })}
+                      accessibilityState={{ disabled: index === activeWidgets.length - 1 }}
+                      disabled={index === activeWidgets.length - 1}
+                      onPress={() => onMove(widget.id, 'down')}
+                      style={({ pressed }) => [
+                        styles.orderButton,
+                        pressed && styles.pressed,
+                        index === activeWidgets.length - 1 && styles.disabledOrderButton,
+                      ]}
+                    >
+                      <MaterialIcons
+                        name="keyboard-arrow-down"
+                        size={25}
+                        color={index === activeWidgets.length - 1 ? '#aab2a4' : '#385832'}
+                      />
+                    </Pressable>
                   </View>
-                  <View style={styles.actionText}>
-                    <ThemedText style={styles.actionTitle} numberOfLines={1}>{widget.title}</ThemedText>
-                    <ThemedText style={styles.actionSubtitle}>
-                      {widget.size === 'large' ? 'Formato amplio' : 'Formato compacto'}
-                    </ThemedText>
-                  </View>
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={`Mover ${widget.title} hacia arriba`}
-                    accessibilityState={{ disabled: index === 0 }}
-                    disabled={index === 0}
-                    onPress={() => onMove(widget.id, 'up')}
-                    style={({ pressed }) => [
-                      styles.orderButton,
-                      pressed && styles.pressed,
-                      index === 0 && styles.disabledOrderButton,
-                    ]}
-                  >
-                    <MaterialIcons name="keyboard-arrow-up" size={25} color={index === 0 ? '#aab2a4' : '#385832'} />
-                  </Pressable>
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={`Mover ${widget.title} hacia abajo`}
-                    accessibilityState={{ disabled: index === activeWidgets.length - 1 }}
-                    disabled={index === activeWidgets.length - 1}
-                    onPress={() => onMove(widget.id, 'down')}
-                    style={({ pressed }) => [
-                      styles.orderButton,
-                      pressed && styles.pressed,
-                      index === activeWidgets.length - 1 && styles.disabledOrderButton,
-                    ]}
-                  >
-                    <MaterialIcons name="keyboard-arrow-down" size={25} color={index === activeWidgets.length - 1 ? '#aab2a4' : '#385832'} />
-                  </Pressable>
-                </View>
-              ))}
+                );
+              })}
 
               {availableWidgets.length > 0 && (
-                <ThemedText style={[styles.sectionTitle, styles.addSectionTitle]}>Añadir widgets</ThemedText>
+                <ThemedText style={[styles.sectionTitle, styles.addSectionTitle]}>
+                  {strings.widgets.actionSheet.addWidgetsSection}
+                </ThemedText>
               )}
               {availableWidgets.length === 0 ? (
                 activeWidgets.length === 0 && (
                   <View style={styles.emptyState}>
                     <MaterialIcons name="task-alt" size={28} color="#6d8063" />
-                    <ThemedText style={styles.emptyText}>Ya tienes todos los widgets disponibles.</ThemedText>
+                    <ThemedText style={styles.emptyText}>
+                      {strings.widgets.actionSheet.allAddedEmpty}
+                    </ThemedText>
                   </View>
                 )
               ) : (
-                availableWidgets.map((widget) => (
-                  <Pressable
-                    key={widget.id}
-                    accessibilityRole="button"
-                    disabled={atLimit}
-                    onPress={() => onAdd(widget.id)}
-                    style={({ pressed }) => [
-                      styles.action,
-                      pressed && !atLimit && styles.pressed,
-                      atLimit && styles.disabledAction,
-                    ]}
-                  >
-                    <View style={styles.actionIcon}>
-                      <MaterialIcons name="add" size={22} color="#206223" />
-                    </View>
-                    <View style={styles.actionText}>
-                      <ThemedText style={styles.actionTitle}>{widget.title}</ThemedText>
-                      <ThemedText style={styles.actionSubtitle}>
-                        {atLimit ? `Límite de ${maxWidgets} widgets alcanzado` : 'Toca para añadir a tu pantalla'}
-                      </ThemedText>
-                    </View>
-                    <MaterialIcons name="add-circle-outline" size={22} color={atLimit ? '#aab2a4' : '#206223'} />
-                  </Pressable>
-                ))
+                availableWidgets.map((widget) => {
+                  const title = getWidgetTitle(widget);
+                  return (
+                    <Pressable
+                      key={widget.id}
+                      accessibilityRole="button"
+                      disabled={atLimit}
+                      onPress={() => onAdd(widget.id)}
+                      style={({ pressed }) => [
+                        styles.action,
+                        pressed && !atLimit && styles.pressed,
+                        atLimit && styles.disabledAction,
+                      ]}
+                    >
+                      <View style={styles.actionIcon}>
+                        <MaterialIcons name="add" size={22} color="#206223" />
+                      </View>
+                      <View style={styles.actionText}>
+                        <ThemedText style={styles.actionTitle}>{title}</ThemedText>
+                        <ThemedText style={styles.actionSubtitle}>
+                          {atLimit
+                            ? t('widgets.actionSheet.limitReached', { max: maxWidgets })
+                            : strings.widgets.actionSheet.tapToAdd}
+                        </ThemedText>
+                      </View>
+                      <MaterialIcons
+                        name="add-circle-outline"
+                        size={22}
+                        color={atLimit ? '#aab2a4' : '#206223'}
+                      />
+                    </Pressable>
+                  );
+                })
               )}
             </ScrollView>
           )}
 
           <ThemedText style={styles.footerHint}>
-            Usa las flechas para reordenar con una mano, o mantén pulsado un widget para arrastrarlo.
+            {strings.widgets.actionSheet.footerHint}
           </ThemedText>
         </View>
       </View>

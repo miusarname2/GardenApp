@@ -4,8 +4,8 @@ import React from 'react';
 import { StyleSheet, View, ViewStyle } from 'react-native';
 
 import { ThemedText } from '@/components/themed-text';
-import { EcoColors } from '@/constants/theme';
 import { getPlantImageSource } from '@/constants/plant-images';
+import { useTranslation } from '@/i18n';
 
 interface PlantHealthCardProps {
   style?: ViewStyle;
@@ -18,12 +18,18 @@ interface PlantHealthCardProps {
 
 export const PlantHealthCard = ({
   style,
-  plantName = 'Fiddle Leaf Fig',
-  plantSpecies = 'Ficus lyrata',
+  plantName,
+  plantSpecies,
   plantImage = 'garden',
-  widgetTitle = 'CURRENT PLANT',
+  widgetTitle,
   compact = false,
 }: PlantHealthCardProps) => {
+  const { strings } = useTranslation();
+
+  const resolvedTitle = widgetTitle || strings.plantCard.currentPlant;
+  const resolvedName = plantName || strings.plantCard.defaultName;
+  const resolvedSpecies = plantSpecies ?? strings.plantCard.defaultSpecies;
+
   return (
     <View style={style}>
       <View style={[styles.heroContainer, compact && styles.compactHeroContainer]}>
@@ -33,23 +39,34 @@ export const PlantHealthCard = ({
           contentFit="cover"
         />
 
-        <BlurView intensity={80} tint="light" style={[styles.floatingBadge, compact && styles.compactFloatingBadge]}>
-          <View>
-            <ThemedText type="labelSmall" style={styles.badgeLabel}>{widgetTitle}</ThemedText>
-            <ThemedText type="headlineMedium" style={[styles.badgeTitle, compact && styles.compactBadgeTitle]}>{plantName}</ThemedText>
-            {plantSpecies.length > 0 && (
-              <ThemedText style={styles.badgeSpecies}>{plantSpecies}</ThemedText>
+        <BlurView
+          intensity={80}
+          tint="light"
+          style={[styles.floatingBadge, compact && styles.compactFloatingBadge]}
+        >
+          <View style={styles.badgeTextWrap}>
+            <ThemedText type="labelSmall" style={styles.badgeLabel}>
+              {resolvedTitle}
+            </ThemedText>
+            <ThemedText
+              type="headlineMedium"
+              style={[styles.badgeTitle, compact && styles.compactBadgeTitle]}
+              numberOfLines={1}
+            >
+              {resolvedName}
+            </ThemedText>
+            {resolvedSpecies.length > 0 && (
+              <ThemedText style={styles.badgeSpecies} numberOfLines={1}>
+                {resolvedSpecies}
+              </ThemedText>
             )}
           </View>
           <View style={styles.statusPill}>
-            <ThemedText type="labelSmall" style={styles.statusPillText}>HEALTHY</ThemedText>
+            <ThemedText type="labelSmall" style={styles.statusPillText}>
+              {strings.plantCard.healthy}
+            </ThemedText>
           </View>
         </BlurView>
-      </View>
-
-      <View style={[styles.editorialHeader, compact && styles.compactEditorialHeader]}>
-        <ThemedText type="labelSmall" style={styles.sectionLabel}>REAL-TIME METRICS</ThemedText>
-        <ThemedText type="headlineLarge" style={styles.sectionTitle}>Huerto Digital</ThemedText>
       </View>
     </View>
   );
@@ -90,6 +107,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: 'rgba(255, 255, 255, 0.4)',
     overflow: 'hidden',
+    gap: 12,
   },
   compactFloatingBadge: {
     bottom: 12,
@@ -99,6 +117,9 @@ const styles = StyleSheet.create({
     flexDirection: 'column',
     alignItems: 'flex-start',
     gap: 8,
+  },
+  badgeTextWrap: {
+    flex: 1,
   },
   badgeLabel: {
     fontSize: 11,
@@ -134,28 +155,5 @@ const styles = StyleSheet.create({
     fontWeight: 'bold',
     textTransform: 'uppercase',
     letterSpacing: 0.5,
-  },
-  editorialHeader: {
-    marginTop: 40,
-    marginBottom: 24,
-    paddingHorizontal: 8,
-  },
-  compactEditorialHeader: {
-    marginTop: 16,
-    marginBottom: 12,
-    paddingHorizontal: 4,
-  },
-  sectionLabel: {
-    fontSize: 11,
-    fontWeight: '700',
-    textTransform: 'uppercase',
-    letterSpacing: 1.2,
-    color: '#707a6c',
-  },
-  sectionTitle: {
-    fontWeight: '800',
-    color: '#171d14',
-    letterSpacing: -0.5,
-    marginTop: 4,
   },
 });

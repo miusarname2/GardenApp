@@ -38,6 +38,42 @@ export function setupDatabase() {
       battery_system INTEGER,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     );`);
+
+    db.execSync(`CREATE TABLE IF NOT EXISTS smartirr_records (
+      seq INTEGER PRIMARY KEY,
+      epoch INTEGER,
+      hora_estado INTEGER,
+      arranque INTEGER,
+      uptime_s INTEGER,
+      tipo INTEGER,
+      modo INTEGER,
+      v_banco REAL,
+      v_min REAL,
+      i_media REAL,
+      i_max REAL,
+      wh_carga REAL,
+      wh_descarga REAL,
+      t_ext REAL,
+      t_caja REAL,
+      t_suelo REAL,
+      hum REAL,
+      ce REAL,
+      ph REAL,
+      n REAL,
+      p REAL,
+      k REAL,
+      ce_tope REAL,
+      riego_s REAL,
+      codigo INTEGER,
+      i_bomba REAL,
+      riego_auto INTEGER,
+      led INTEGER
+    );`);
+
+    db.execSync(`CREATE TABLE IF NOT EXISTS smartirr_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT
+    );`);
     
     // Migrations: Add new columns if they don't exist
     const columns = [

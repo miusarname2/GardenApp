@@ -1,34 +1,45 @@
+import { MaterialIcons } from '@expo/vector-icons';
+import { BlurView } from 'expo-blur';
+import { LinearGradient } from 'expo-linear-gradient';
 import { Tabs } from 'expo-router';
 import React from 'react';
-import { View, TouchableOpacity, StyleSheet } from 'react-native';
-import type { BottomTabBarProps } from 'expo-router/build/layouts/Tabs';
-import { MaterialIcons } from '@expo/vector-icons';
-import { LinearGradient } from 'expo-linear-gradient';
-import { ThemedText } from '@/components/themed-text';
-import { BlurView } from 'expo-blur';
+import { StyleSheet, TouchableOpacity, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-function CustomTabBar({ state, descriptors, emitter, navigateToTab }: BottomTabBarProps) {
+import { ThemedText } from '@/components/themed-text';
+import { useTranslation } from '@/i18n';
+
+type CustomTabBarProps = Parameters<NonNullable<React.ComponentProps<typeof Tabs>['tabBar']>>[0];
+
+const TAB_ICONS: Record<string, keyof typeof MaterialIcons.glyphMap> = {
+  index: 'dashboard',
+  monitoring: 'timeline',
+  manual: 'tune',
+};
+
+function CustomTabBar({ state, descriptors, emitter, navigateToTab }: CustomTabBarProps) {
   const insets = useSafeAreaInsets();
 
   return (
-    <View style={[
-      styles.tabBarContainer, 
-      { 
-        bottom: Math.max(insets.bottom, 16),
-        marginHorizontal: 16,
-      }
-    ]}>
+    <View
+      style={[
+        styles.tabBarContainer,
+        {
+          bottom: Math.max(insets.bottom, 16),
+          marginHorizontal: 16,
+        },
+      ]}
+    >
       <BlurView intensity={80} tint="light" style={StyleSheet.absoluteFill} />
       <View style={styles.tabBarContent}>
         {state.routes.map((route, index) => {
           const { options } = descriptors[route.key];
           const label =
-            options.tabBarLabel !== undefined
+            typeof options.tabBarLabel === 'string'
               ? options.tabBarLabel
               : options.title !== undefined
-              ? options.title
-              : route.name;
+                ? options.title
+                : route.name;
 
           const isFocused = state.index === index;
 
@@ -44,19 +55,14 @@ function CustomTabBar({ state, descriptors, emitter, navigateToTab }: BottomTabB
             }
           };
 
-          const getIconName = () => {
-            if (route.name === 'index') return 'dashboard';
-            if (route.name === 'explore') return 'timeline';
-            if (route.name === 'settings') return 'bluetooth-searching';
-            return 'circle';
-          };
+          const iconName = TAB_ICONS[route.name] ?? 'circle';
 
           if (isFocused) {
             return (
               <TouchableOpacity
                 key={route.key}
                 accessibilityRole="button"
-                accessibilityState={isFocused ? { selected: true } : {}}
+                accessibilityState={{ selected: true }}
                 onPress={onPress}
                 style={styles.activeTabContainer}
                 activeOpacity={0.9}
@@ -67,8 +73,8 @@ function CustomTabBar({ state, descriptors, emitter, navigateToTab }: BottomTabB
                   end={{ x: 1, y: 1 }}
                   style={styles.activeGradient}
                 >
-                  <MaterialIcons name={getIconName() as any} size={24} color="#ffffff" />
-                  <ThemedText style={styles.activeTabText}>{label as string}</ThemedText>
+                  <MaterialIcons name={iconName} size={24} color="#ffffff" />
+                  <ThemedText style={styles.activeTabText}>{label}</ThemedText>
                 </LinearGradient>
               </TouchableOpacity>
             );
@@ -78,13 +84,13 @@ function CustomTabBar({ state, descriptors, emitter, navigateToTab }: BottomTabB
             <TouchableOpacity
               key={route.key}
               accessibilityRole="button"
-              accessibilityState={isFocused ? { selected: true } : {}}
+              accessibilityState={{ selected: false }}
               onPress={onPress}
               style={styles.inactiveTabContainer}
               activeOpacity={0.7}
             >
-              <MaterialIcons name={getIconName() as any} size={24} color="#707a6c" />
-              <ThemedText style={styles.inactiveTabText}>{label as string}</ThemedText>
+              <MaterialIcons name={iconName} size={24} color="#707a6c" />
+              <ThemedText style={styles.inactiveTabText}>{label}</ThemedText>
             </TouchableOpacity>
           );
         })}
@@ -94,15 +100,18 @@ function CustomTabBar({ state, descriptors, emitter, navigateToTab }: BottomTabB
 }
 
 export default function TabLayout() {
+  const { strings } = useTranslation();
+
   return (
     <Tabs
       tabBar={(props) => <CustomTabBar {...props} />}
       screenOptions={{
         headerShown: false,
-      }}>
-      <Tabs.Screen name="index" options={{ title: 'Dashboard' }} />
-      <Tabs.Screen name="explore" options={{ title: 'History' }} />
-      <Tabs.Screen name="settings" options={{ title: 'Settings' }} />
+      }}
+    >
+      <Tabs.Screen name="index" options={{ title: strings.tabs.dashboard }} />
+      <Tabs.Screen name="monitoring" options={{ title: strings.tabs.monitoring }} />
+      <Tabs.Screen name="manual" options={{ title: strings.tabs.manual }} />
     </Tabs>
   );
 }
@@ -134,7 +143,7 @@ const styles = StyleSheet.create({
   activeTabContainer: {
     alignItems: 'center',
     justifyContent: 'center',
-    transform: [{ scale: 1.1 }],
+    transform: [{ scale: 1.06 }],
   },
   activeGradient: {
     flexDirection: 'column',

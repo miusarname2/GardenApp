@@ -1,6 +1,6 @@
 import { MaterialIcons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { ComponentRef, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Animated,
   PanResponder,
@@ -9,8 +9,11 @@ import {
   View,
   ViewStyle,
 } from 'react-native';
+
 import { ThemedText } from '@/components/themed-text';
 import { WidgetItem } from '@/contexts/widget-preferences-context';
+import { useReducedMotion } from '@/hooks/use-reduced-motion';
+import { useTranslation } from '@/i18n';
 
 export interface WidgetBounds {
   x: number;
@@ -43,6 +46,57 @@ interface EditableWidgetProps {
 const LONG_PRESS_DELAY = 250;
 const DRAG_THRESHOLD = 10;
 
+interface GestureRuntimeState {
+  dragOffsetValue: { x: number; y: number };
+  dragBaseline: { x: number; y: number };
+  dragCenter: WidgetCenter;
+  dragOffsetAnchor: { x: number; y: number };
+  bounds: WidgetBounds | null;
+  isDraggingRef: boolean;
+  floatAnimation: Animated.CompositeAnimation | null;
+  longPressTimer: ReturnType<typeof setTimeout> | null;
+  touchStartedAt: number | null;
+  touchEligible: boolean;
+  longPressReady: boolean;
+  dragStarted: boolean;
+  callbacks: {
+    onPosition: (id: string, bounds: WidgetBounds) => void;
+    onLongPress: (widget: WidgetItem) => void;
+    onDrag: (id: string, x: number, y: number) => DragReorderResult | null;
+    onDragEnd: () => void;
+    id: string;
+    widget: WidgetItem;
+  };
+}
+
+const gestureRuntimeMap = new WeakMap<object, GestureRuntimeState>();
+
+function getGestureRuntime(
+  token: object,
+  initialCallbacks: GestureRuntimeState['callbacks'],
+): GestureRuntimeState {
+  let state = gestureRuntimeMap.get(token);
+  if (!state) {
+    state = {
+      dragOffsetValue: { x: 0, y: 0 },
+      dragBaseline: { x: 0, y: 0 },
+      dragCenter: { x: 0, y: 0 },
+      dragOffsetAnchor: { x: 0, y: 0 },
+      bounds: null,
+      isDraggingRef: false,
+      floatAnimation: null,
+      longPressTimer: null,
+      touchStartedAt: null,
+      touchEligible: false,
+      longPressReady: false,
+      dragStarted: false,
+      callbacks: initialCallbacks,
+    };
+    gestureRuntimeMap.set(token, state);
+  }
+  return state;
+}
+
 export function EditableWidget({
   widget,
   positionVersion = 0,
@@ -53,111 +107,142 @@ export function EditableWidget({
   onDragEnd,
   children,
 }: EditableWidgetProps) {
-  const widgetRef = useRef<View>(null);
-  const dragOffset = useRef(new Animated.ValueXY()).current;
-  const dragOffsetValue = useRef({ x: 0, y: 0 });
-  const floatOffset = useRef(new Animated.Value(0)).current;
-  const scale = useRef(new Animated.Value(1)).current;
-  const dragBaseline = useRef({ x: 0, y: 0 });
-  const dragCenter = useRef<WidgetCenter>({ x: 0, y: 0 });
-  const dragOffsetAnchor = useRef({ x: 0, y: 0 });
-  const bounds = useRef<WidgetBounds | null>(null);
-  const isDraggingRef = useRef(false);
-  const floatAnimation = useRef<Animated.CompositeAnimation | null>(null);
-  const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const touchStartedAt = useRef<number | null>(null);
-  const touchEligible = useRef(false);
-  const longPressReady = useRef(false);
-  const dragStarted = useRef(false);
+  const { strings } = useTranslation();
+  const reduceMotion = useReducedMotion();
+
+  const widgetRef = useRef<ComponentRef<typeof View>>(null);
+  const [instanceToken] = useState(() => ({}));
+  const [dragOffset] = useState(() => new Animated.ValueXY());
+  const [floatOffset] = useState(() => new Animated.Value(0));
+  const [scale] = useState(() => new Animated.Value(1));
+  const [translateY] = useState(() => Animated.add(dragOffset.y, floatOffset));
   const [isDragging, setIsDragging] = useState(false);
-  const callbacks = useRef({ onPosition, onLongPress, onDrag, onDragEnd, id: widget.id, widget });
-  callbacks.current = { onPosition, onLongPress, onDrag, onDragEnd, id: widget.id, widget };
 
-  const reportPosition = useCallback((animateLayout = true) => {
-    widgetRef.current?.measureInWindow((x, y, width, height) => {
-      const previous = bounds.current;
-      bounds.current = { x, y, width, height };
-      callbacks.current.onPosition(callbacks.current.id, { x, y, width, height });
-
-      if (animateLayout && previous && !isDraggingRef.current) {
-        const deltaX = previous.x - x;
-        const deltaY = previous.y - y;
-        if (Math.abs(deltaX) > 1 || Math.abs(deltaY) > 1) {
-          dragOffset.setValue({ x: deltaX, y: deltaY });
-          Animated.spring(dragOffset, {
-            toValue: { x: 0, y: 0 },
-            damping: 19,
-            stiffness: 190,
-            mass: 0.8,
-            useNativeDriver: true,
-          }).start();
-        }
-      }
+  useEffect(() => {
+    const state = getGestureRuntime(instanceToken, {
+      onPosition,
+      onLongPress,
+      onDrag,
+      onDragEnd,
+      id: widget.id,
+      widget,
     });
-  }, [dragOffset]);
+    state.callbacks = { onPosition, onLongPress, onDrag, onDragEnd, id: widget.id, widget };
+  }, [instanceToken, onPosition, onLongPress, onDrag, onDragEnd, widget]);
 
-  const panResponder = useMemo(
-    () => PanResponder.create({
+  const clearLongPressTimer = useCallback(() => {
+    const state = gestureRuntimeMap.get(instanceToken);
+    if (state?.longPressTimer) clearTimeout(state.longPressTimer);
+    if (state) state.longPressTimer = null;
+  }, [instanceToken]);
+
+  const reportPosition = useCallback(
+    (animateLayout = true) => {
+      widgetRef.current?.measureInWindow((x, y, width, height) => {
+        const state = gestureRuntimeMap.get(instanceToken);
+        if (!state) return;
+        const previous = state.bounds;
+        state.bounds = { x, y, width, height };
+        state.callbacks.onPosition(state.callbacks.id, { x, y, width, height });
+
+        if (animateLayout && !reduceMotion && previous && !state.isDraggingRef) {
+          const deltaX = previous.x - x;
+          const deltaY = previous.y - y;
+          if (Math.abs(deltaX) > 1 || Math.abs(deltaY) > 1) {
+            dragOffset.setValue({ x: deltaX, y: deltaY });
+            Animated.spring(dragOffset, {
+              toValue: { x: 0, y: 0 },
+              damping: 19,
+              stiffness: 190,
+              mass: 0.8,
+              useNativeDriver: true,
+            }).start();
+          }
+        }
+      });
+    },
+    [dragOffset, instanceToken, reduceMotion],
+  );
+
+  const [panResponder] = useState(() =>
+    PanResponder.create({
       onStartShouldSetPanResponder: () => false,
       onMoveShouldSetPanResponderCapture: (_, gesture) => {
+        const state = gestureRuntimeMap.get(instanceToken);
+        if (!state) return false;
         const moved = Math.abs(gesture.dx) > DRAG_THRESHOLD || Math.abs(gesture.dy) > DRAG_THRESHOLD;
         if (!moved) return false;
-        if (longPressReady.current) {
-          dragStarted.current = true;
+        if (state.longPressReady) {
+          state.dragStarted = true;
           return true;
         }
-        clearLongPressTimer();
-        touchEligible.current = false;
+        if (state.longPressTimer) clearTimeout(state.longPressTimer);
+        state.longPressTimer = null;
+        state.touchEligible = false;
         return false;
       },
       onPanResponderTerminationRequest: () => false,
       onPanResponderGrant: () => {
-        dragBaseline.current = { x: 0, y: 0 };
-        dragOffsetValue.current = { x: 0, y: 0 };
-        dragOffsetAnchor.current = { x: 0, y: 0 };
-        isDraggingRef.current = true;
-        floatAnimation.current?.stop();
+        const state = gestureRuntimeMap.get(instanceToken);
+        if (!state) return;
+        state.dragBaseline = { x: 0, y: 0 };
+        state.dragOffsetValue = { x: 0, y: 0 };
+        state.dragOffsetAnchor = { x: 0, y: 0 };
+        state.isDraggingRef = true;
+        state.floatAnimation?.stop();
         floatOffset.setValue(0);
-        if (bounds.current) {
-          dragCenter.current = {
-            x: bounds.current.x + bounds.current.width / 2,
-            y: bounds.current.y + bounds.current.height / 2,
+        if (state.bounds) {
+          state.dragCenter = {
+            x: state.bounds.x + state.bounds.width / 2,
+            y: state.bounds.y + state.bounds.height / 2,
           };
         }
         setIsDragging(true);
         Animated.spring(scale, { toValue: 1.035, useNativeDriver: true, speed: 24 }).start();
       },
       onPanResponderMove: (_, gesture) => {
-        const reorder = callbacks.current.onDrag(
-          callbacks.current.id,
-          dragCenter.current.x + gesture.dx - dragBaseline.current.x,
-          dragCenter.current.y + gesture.dy - dragBaseline.current.y,
+        const state = gestureRuntimeMap.get(instanceToken);
+        if (!state) return;
+        const reorder = state.callbacks.onDrag(
+          state.callbacks.id,
+          state.dragCenter.x + gesture.dx - state.dragBaseline.x,
+          state.dragCenter.y + gesture.dy - state.dragBaseline.y,
         );
         if (reorder) {
-          dragOffsetValue.current = {
-            x: dragOffsetAnchor.current.x + gesture.dx - dragBaseline.current.x - reorder.layoutDeltaX,
-            y: dragOffsetAnchor.current.y + gesture.dy - dragBaseline.current.y - reorder.layoutDeltaY,
+          state.dragOffsetValue = {
+            x:
+              state.dragOffsetAnchor.x +
+              gesture.dx -
+              state.dragBaseline.x -
+              reorder.layoutDeltaX,
+            y:
+              state.dragOffsetAnchor.y +
+              gesture.dy -
+              state.dragBaseline.y -
+              reorder.layoutDeltaY,
           };
-          dragOffsetAnchor.current = dragOffsetValue.current;
-          dragOffset.setValue(dragOffsetValue.current);
-          dragCenter.current = {
-            x: dragCenter.current.x + gesture.dx - dragBaseline.current.x,
-            y: dragCenter.current.y + gesture.dy - dragBaseline.current.y,
+          state.dragOffsetAnchor = state.dragOffsetValue;
+          dragOffset.setValue(state.dragOffsetValue);
+          state.dragCenter = {
+            x: state.dragCenter.x + gesture.dx - state.dragBaseline.x,
+            y: state.dragCenter.y + gesture.dy - state.dragBaseline.y,
           };
-          dragBaseline.current = { x: gesture.dx, y: gesture.dy };
+          state.dragBaseline = { x: gesture.dx, y: gesture.dy };
         } else {
-          dragOffsetValue.current = {
-            x: dragOffsetAnchor.current.x + gesture.dx - dragBaseline.current.x,
-            y: dragOffsetAnchor.current.y + gesture.dy - dragBaseline.current.y,
+          state.dragOffsetValue = {
+            x: state.dragOffsetAnchor.x + gesture.dx - state.dragBaseline.x,
+            y: state.dragOffsetAnchor.y + gesture.dy - state.dragBaseline.y,
           };
-          dragOffset.setValue(dragOffsetValue.current);
+          dragOffset.setValue(state.dragOffsetValue);
         }
       },
       onPanResponderRelease: () => {
-        isDraggingRef.current = false;
+        const state = gestureRuntimeMap.get(instanceToken);
+        if (!state) return;
+        state.isDraggingRef = false;
         setIsDragging(false);
-        dragOffsetValue.current = { x: 0, y: 0 };
-        dragOffsetAnchor.current = { x: 0, y: 0 };
+        state.dragOffsetValue = { x: 0, y: 0 };
+        state.dragOffsetAnchor = { x: 0, y: 0 };
         Animated.parallel([
           Animated.spring(dragOffset, {
             toValue: { x: 0, y: 0 },
@@ -172,14 +257,16 @@ export function EditableWidget({
             stiffness: 220,
             useNativeDriver: true,
           }),
-        ]).start(() => floatAnimation.current?.start());
-        callbacks.current.onDragEnd();
+        ]).start(() => state.floatAnimation?.start());
+        state.callbacks.onDragEnd();
       },
       onPanResponderTerminate: () => {
-        isDraggingRef.current = false;
+        const state = gestureRuntimeMap.get(instanceToken);
+        if (!state) return;
+        state.isDraggingRef = false;
         setIsDragging(false);
-        dragOffsetValue.current = { x: 0, y: 0 };
-        dragOffsetAnchor.current = { x: 0, y: 0 };
+        state.dragOffsetValue = { x: 0, y: 0 };
+        state.dragOffsetAnchor = { x: 0, y: 0 };
         Animated.parallel([
           Animated.spring(dragOffset, {
             toValue: { x: 0, y: 0 },
@@ -194,47 +281,59 @@ export function EditableWidget({
             stiffness: 220,
             useNativeDriver: true,
           }),
-        ]).start(() => floatAnimation.current?.start());
-        callbacks.current.onDragEnd();
+        ]).start(() => state.floatAnimation?.start());
+        state.callbacks.onDragEnd();
       },
     }),
-    [dragOffset, scale],
   );
 
   useEffect(() => {
+    const state = getGestureRuntime(instanceToken, {
+      onPosition,
+      onLongPress,
+      onDrag,
+      onDragEnd,
+      id: widget.id,
+      widget,
+    });
+
+    if (reduceMotion) {
+      floatOffset.setValue(0);
+      return () => {
+        if (state.longPressTimer) clearTimeout(state.longPressTimer);
+      };
+    }
+
     const float = Animated.loop(
       Animated.sequence([
         Animated.timing(floatOffset, { toValue: -2.5, duration: 1700, useNativeDriver: true }),
         Animated.timing(floatOffset, { toValue: 0, duration: 1700, useNativeDriver: true }),
       ]),
     );
-    floatAnimation.current = float;
+    state.floatAnimation = float;
     float.start();
     return () => {
       float.stop();
-      floatAnimation.current = null;
-      if (longPressTimer.current) clearTimeout(longPressTimer.current);
+      state.floatAnimation = null;
+      if (state.longPressTimer) clearTimeout(state.longPressTimer);
     };
-  }, [floatOffset]);
+  }, [floatOffset, instanceToken, onDrag, onDragEnd, onLongPress, onPosition, reduceMotion, widget]);
 
   useEffect(() => {
     reportPosition(false);
   }, [widget.size, positionVersion, reportPosition]);
 
-  const clearLongPressTimer = () => {
-    if (longPressTimer.current) clearTimeout(longPressTimer.current);
-    longPressTimer.current = null;
-  };
-
   const handleTouchStart = () => {
     clearLongPressTimer();
-    touchStartedAt.current = Date.now();
-    touchEligible.current = true;
-    longPressReady.current = false;
-    dragStarted.current = false;
-    longPressTimer.current = setTimeout(() => {
-      if (touchEligible.current) {
-        longPressReady.current = true;
+    const state = gestureRuntimeMap.get(instanceToken);
+    if (!state) return;
+    state.touchStartedAt = Date.now();
+    state.touchEligible = true;
+    state.longPressReady = false;
+    state.dragStarted = false;
+    state.longPressTimer = setTimeout(() => {
+      if (state.touchEligible) {
+        state.longPressReady = true;
         void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
       }
     }, LONG_PRESS_DELAY);
@@ -242,37 +341,34 @@ export function EditableWidget({
 
   const handleTouchEnd = () => {
     clearLongPressTimer();
-    const heldLongEnough = touchStartedAt.current !== null &&
-      Date.now() - touchStartedAt.current >= LONG_PRESS_DELAY;
-    if (touchEligible.current && (longPressReady.current || heldLongEnough) && !dragStarted.current) {
-      if (!longPressReady.current) {
+    const state = gestureRuntimeMap.get(instanceToken);
+    if (!state) return;
+    const heldLongEnough =
+      state.touchStartedAt !== null && Date.now() - state.touchStartedAt >= LONG_PRESS_DELAY;
+    if (state.touchEligible && (state.longPressReady || heldLongEnough) && !state.dragStarted) {
+      if (!state.longPressReady) {
         void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
       }
-      callbacks.current.onLongPress(callbacks.current.widget);
+      state.callbacks.onLongPress(state.callbacks.widget);
     }
-    touchStartedAt.current = null;
-    touchEligible.current = false;
-    longPressReady.current = false;
-    dragStarted.current = false;
+    state.touchStartedAt = null;
+    state.touchEligible = false;
+    state.longPressReady = false;
+    state.dragStarted = false;
   };
 
   const handleTouchCancel = () => {
     clearLongPressTimer();
-    touchStartedAt.current = null;
-    touchEligible.current = false;
-    longPressReady.current = false;
-    dragStarted.current = false;
+    const state = gestureRuntimeMap.get(instanceToken);
+    if (!state) return;
+    state.touchStartedAt = null;
+    state.touchEligible = false;
+    state.longPressReady = false;
+    state.dragStarted = false;
   };
-
-  const translateY = Animated.add(dragOffset.y, floatOffset);
 
   return (
     <Animated.View
-      ref={widgetRef}
-      onLayout={() => reportPosition()}
-      onTouchStartCapture={handleTouchStart}
-      onTouchEndCapture={handleTouchEnd}
-      onTouchCancelCapture={handleTouchCancel}
       style={[
         style,
         styles.widget,
@@ -287,11 +383,19 @@ export function EditableWidget({
       ]}
       {...panResponder.panHandlers}
     >
-      {children}
+      <View
+        ref={widgetRef}
+        onLayout={() => reportPosition()}
+        onTouchStartCapture={handleTouchStart}
+        onTouchEndCapture={handleTouchEnd}
+        onTouchCancelCapture={handleTouchCancel}
+      >
+        {children}
+      </View>
       {isDragging && (
         <View pointerEvents="none" style={styles.dragHint}>
           <MaterialIcons name="open-with" size={16} color="#fff" />
-          <ThemedText style={styles.dragHintText}>Suelta para colocar</ThemedText>
+          <ThemedText style={styles.dragHintText}>{strings.widgets.dropToPlace}</ThemedText>
         </View>
       )}
     </Animated.View>

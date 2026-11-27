@@ -1,3 +1,6 @@
+import { MaterialIcons } from '@expo/vector-icons';
+import { LinearGradient } from 'expo-linear-gradient';
+import { router } from 'expo-router';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Alert,
@@ -7,63 +10,67 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
-import { MaterialIcons } from '@expo/vector-icons';
-import { LinearGradient } from 'expo-linear-gradient';
-import { router } from 'expo-router';
 
-import { ThemedText } from '@/components/themed-text';
+import { DashboardMetricCard } from '@/components/DashboardMetricCard';
 import { EditableWidget, WidgetBounds } from '@/components/EditableWidget';
 import { PlantHealthCard } from '@/components/PlantHealthCard';
-import { DashboardMetricCard } from '@/components/DashboardMetricCard';
+import { PlantSettingsPanel } from '@/components/PlantSettingsPanel';
+import { ThemedText } from '@/components/themed-text';
 import { WidgetActionSheet } from '@/components/WidgetActionSheet';
 import { EcoColors } from '@/constants/theme';
-import { getDb } from '@/db';
 import { useSensorContext } from '@/contexts/sensor-context';
 import { useWidgetPreferences, WidgetItem } from '@/contexts/widget-preferences-context';
+import { useTranslation } from '@/i18n';
 
-interface HistoryEntry {
-  id: number;
-  action: string;
-  created_at: string;
-}
+const MAX_DASHBOARD_WIDGETS = 8;
 
 export default function DashboardScreen() {
   const insets = useSafeAreaInsets();
-  const { metrics, connectionStatus, allSensors, activeSensorId } = useSensorContext();
+  const { t, strings } = useTranslation();
+  const { metrics, connectionStatus } = useSensorContext();
   const { preferences, savePreferences } = useWidgetPreferences();
-  const [history, setHistory] = useState<HistoryEntry[]>([]);
-  const [growthIndex, setGrowthIndex] = useState(0);
+
   const [positionVersion, setPositionVersion] = useState(0);
-  const [widgets, setWidgets] = useState(preferences.dashboardWidgets);
+  const [dragOrder, setDragOrder] = useState<WidgetItem[] | null>(null);
   const [isWidgetSheetOpen, setIsWidgetSheetOpen] = useState(false);
+  const [isPlantPanelOpen, setIsPlantPanelOpen] = useState(false);
   const [selectedWidgetId, setSelectedWidgetId] = useState<string | null>(null);
+
+  const widgets = dragOrder ?? preferences.dashboardWidgets;
   const widgetBounds = useRef<Record<string, WidgetBounds>>({});
   const lastDropTarget = useRef<string | null>(null);
-  const widgetsRef = useRef(preferences.dashboardWidgets);
+  const widgetsRef = useRef(widgets);
 
   useEffect(() => {
-    widgetsRef.current = preferences.dashboardWidgets;
-    setWidgets(preferences.dashboardWidgets);
-  }, [preferences.dashboardWidgets]);
+    widgetsRef.current = widgets;
+  }, [widgets]);
 
   const persistWidgets = async (nextWidgets: WidgetItem[]) => {
     try {
       await savePreferences({ ...preferences, dashboardWidgets: nextWidgets });
     } catch (error) {
       console.warn('[Dashboard] Failed to save widgets:', error);
-      Alert.alert('No se guardaron los widgets', 'Revisa el almacenamiento del dispositivo e inténtalo de nuevo.');
+      Alert.alert(strings.dashboard.saveWidgetsErrorTitle, strings.dashboard.saveWidgetsErrorBody);
+    } finally {
+      setDragOrder(null);
     }
   };
 
   const handleWidgetDrag = (id: string, x: number, y: number) => {
-    const enabledIds = new Set(widgetsRef.current.filter((widget) => widget.enabled).map((widget) => widget.id));
-    const target = Object.entries(widgetBounds.current).find(([targetId, bounds]) =>
-      targetId !== id &&
-      enabledIds.has(targetId) &&
-      x >= bounds.x + bounds.width * 0.25 &&
-      x <= bounds.x + bounds.width * 0.75 &&
-      y >= bounds.y + bounds.height * 0.25 &&
-      y <= bounds.y + bounds.height * 0.75,
+    if (id === 'plant') return null;
+    const enabledIds = new Set(
+      widgetsRef.current
+        .filter((widget) => widget.enabled && widget.id !== 'plant')
+        .map((widget) => widget.id),
+    );
+    const target = Object.entries(widgetBounds.current).find(
+      ([targetId, bounds]) =>
+        targetId !== id &&
+        enabledIds.has(targetId) &&
+        x >= bounds.x + bounds.width * 0.25 &&
+        x <= bounds.x + bounds.width * 0.75 &&
+        y >= bounds.y + bounds.height * 0.25 &&
+        y <= bounds.y + bounds.height * 0.75,
     );
     if (!target || lastDropTarget.current === target[0]) return null;
 
@@ -73,13 +80,15 @@ export default function DashboardScreen() {
     const sourceBounds = widgetBounds.current[id];
     const targetBounds = widgetBounds.current[target[0]];
     if (!sourceBounds || !targetBounds) return null;
+
     lastDropTarget.current = target[0];
     const next = [...widgetsRef.current];
     [next[sourceIndex], next[targetIndex]] = [next[targetIndex], next[sourceIndex]];
     widgetBounds.current[id] = targetBounds;
     widgetBounds.current[target[0]] = sourceBounds;
     widgetsRef.current = next;
-    setWidgets(next);
+    setDragOrder(next);
+
     return {
       layoutDeltaX: targetBounds.x + targetBounds.width / 2 - sourceBounds.x - sourceBounds.width / 2,
       layoutDeltaY: targetBounds.y + targetBounds.height / 2 - sourceBounds.y - sourceBounds.height / 2,
@@ -87,17 +96,17 @@ export default function DashboardScreen() {
   };
 
   const updateWidget = (id: string, updates: Partial<WidgetItem>) => {
-    const next = widgetsRef.current.map((widget) => (
-      widget.id === id ? { ...widget, ...updates } : widget
-    ));
+    const next = widgetsRef.current.map((widget) =>
+      widget.id === id ? { ...widget, ...updates } : widget,
+    );
     widgetsRef.current = next;
-    setWidgets(next);
+    setDragOrder(next);
     void persistWidgets(next);
   };
 
   const moveWidget = (id: string, direction: 'up' | 'down') => {
     const current = widgetsRef.current;
-    const activeIndexes = current.flatMap((widget, index) => widget.enabled ? [index] : []);
+    const activeIndexes = current.flatMap((widget, index) => (widget.enabled ? [index] : []));
     const currentPosition = activeIndexes.findIndex((index) => current[index].id === id);
     const targetPosition = currentPosition + (direction === 'up' ? -1 : 1);
     if (currentPosition < 0 || targetPosition < 0 || targetPosition >= activeIndexes.length) return;
@@ -107,45 +116,27 @@ export default function DashboardScreen() {
     const targetIndex = activeIndexes[targetPosition];
     [next[currentIndex], next[targetIndex]] = [next[targetIndex], next[currentIndex]];
     widgetsRef.current = next;
-    setWidgets(next);
+    setDragOrder(next);
     void persistWidgets(next);
   };
 
   const addWidget = (id: string) => {
     const count = widgetsRef.current.filter((widget) => widget.enabled).length;
-    if (count >= 8) {
-      Alert.alert('Límite alcanzado', 'El Dashboard permite un máximo de 8 widgets.');
+    if (count >= MAX_DASHBOARD_WIDGETS) {
+      Alert.alert(
+        strings.dashboard.widgetLimitTitle,
+        t('dashboard.widgetLimitBody', { max: MAX_DASHBOARD_WIDGETS }),
+      );
       return;
     }
     updateWidget(id, { enabled: true });
   };
 
-  useEffect(() => {
-    try {
-      const db = getDb();
-      setHistory(db.getAllSync<HistoryEntry>('SELECT id, action, created_at FROM history ORDER BY created_at DESC LIMIT 3'));
-    } catch (error) {
-      console.warn('Dashboard DB Error:', error);
-    }
-  }, []);
-
-  useEffect(() => {
-    try {
-      const db = getDb();
-      const activeSensor = allSensors.find((sensor) => sensor.deviceId === activeSensorId);
-      const latestMetric = activeSensor?.sensorDbId != null
-        ? db.getFirstSync<{ growth_index: number | null }>(
-          'SELECT growth_index FROM metrics WHERE sensor_id = ? OR sensor_id IS NULL ORDER BY created_at DESC LIMIT 1',
-          [activeSensor.sensorDbId],
-        )
-        : db.getFirstSync<{ growth_index: number | null }>(
-          'SELECT growth_index FROM metrics WHERE sensor_id IS NULL ORDER BY created_at DESC LIMIT 1',
-        );
-      setGrowthIndex(latestMetric?.growth_index ?? 0);
-    } catch (error) {
-      console.warn('Dashboard growth index error:', error);
-    }
-  }, [metrics, allSensors, activeSensorId]);
+  const getWidgetTitle = (widget: WidgetItem) => {
+    const key = `widgets.titles.${widget.id}`;
+    const translated = t(key);
+    return translated === key ? widget.title : translated;
+  };
 
   const metricValues = {
     hydration: metrics?.hydration ?? 68,
@@ -153,20 +144,16 @@ export default function DashboardScreen() {
     temp: metrics?.temp ?? 24,
     humidity: metrics?.humidity ?? 52,
     batPanel: metrics?.batPanel ?? 92,
-    batSys: metrics?.batSys ?? 78,
-  };
-
-  const formatDate = (dateStr: string) => {
-    const date = new Date(dateStr);
-    return date.toLocaleDateString('en-US', { month: 'short', day: '2-digit' }).toUpperCase();
   };
 
   const renderWidget = (widget: WidgetItem) => {
+    const title = getWidgetTitle(widget);
+
     const metricCards: Record<string, React.ReactNode> = {
       hydration: (
         <DashboardMetricCard
           icon="water-drop"
-          title={widget.title}
+          title={title}
           value={`${metricValues.hydration}%`}
           color={EcoColors.primary}
           backgroundColor={EcoColors.surfaceContainerLow}
@@ -175,9 +162,9 @@ export default function DashboardScreen() {
       light: (
         <DashboardMetricCard
           icon="light-mode"
-          title={widget.title}
+          title={title}
           value={`${(metricValues.light / 1000).toFixed(1)}k`}
-          detail="LUX • OPTIMAL"
+          detail={strings.dashboard.lightOptimalDetail}
           color={EcoColors.tertiary}
           backgroundColor={EcoColors.surfaceContainerHighest}
         />
@@ -185,7 +172,7 @@ export default function DashboardScreen() {
       temperature: (
         <DashboardMetricCard
           icon="thermostat"
-          title={widget.title}
+          title={title}
           value={`${metricValues.temp}°C`}
           color={EcoColors.error}
           backgroundColor={EcoColors.surfaceContainerHigh}
@@ -194,7 +181,7 @@ export default function DashboardScreen() {
       humidity: (
         <DashboardMetricCard
           icon="waves"
-          title={widget.title}
+          title={title}
           value={`${metricValues.humidity}%`}
           color={EcoColors.secondary}
           backgroundColor={EcoColors.surfaceContainer}
@@ -203,19 +190,10 @@ export default function DashboardScreen() {
       panelBattery: (
         <DashboardMetricCard
           icon="solar-power"
-          title={widget.title}
+          title={title}
           value={`${metricValues.batPanel}%`}
           color={EcoColors.primary}
           backgroundColor={EcoColors.surfaceContainerLow}
-        />
-      ),
-      systemBattery: (
-        <DashboardMetricCard
-          icon="battery-full"
-          title={widget.title}
-          value={`${metricValues.batSys}%`}
-          color={EcoColors.tertiary}
-          backgroundColor={EcoColors.surfaceContainerHighest}
         />
       ),
     };
@@ -227,30 +205,19 @@ export default function DashboardScreen() {
           plantName={preferences.plantName}
           plantSpecies={preferences.plantSpecies}
           plantImage={preferences.plantImage}
-          widgetTitle={widget.title}
+          widgetTitle={title}
           compact={widget.size === 'small'}
         />
       );
     } else if (metricCards[widget.id]) {
       content = metricCards[widget.id];
-    } else if (widget.id === 'growthSnapshot') {
-      content = (
-        <DashboardMetricCard
-          icon="trending-up"
-          title={widget.title}
-          value={`${growthIndex.toFixed(1)}%`}
-          detail="Último registro"
-          color={EcoColors.primary}
-          backgroundColor="#e9f0e1"
-        />
-      );
     } else if (widget.id === 'environment') {
       content = (
         <DashboardMetricCard
           icon="air"
-          title={widget.title}
+          title={title}
           value={`${metricValues.temp}°C`}
-          detail={`Humedad ${metricValues.humidity}%`}
+          detail={t('dashboard.environmentDetail', { humidity: metricValues.humidity })}
           color={EcoColors.secondary}
           backgroundColor="#e5efeb"
         />
@@ -260,35 +227,13 @@ export default function DashboardScreen() {
         <View style={[styles.tipCard, widget.size === 'small' && styles.compactTipCard]}>
           <MaterialIcons name="lightbulb" size={24} color={EcoColors.primary} />
           <View style={styles.tipContent}>
-            <ThemedText style={styles.tipTitle}>{widget.title}</ThemedText>
+            <ThemedText style={styles.tipTitle}>{title}</ThemedText>
             <ThemedText style={styles.tipDescription}>
               {metricValues.hydration < 40
-                ? 'La hidratación está baja; revisa la humedad del sustrato.'
-                : 'La hidratación se ve bien. Mantén el seguimiento regular de tu planta.'}
+                ? strings.dashboard.careTipLow
+                : strings.dashboard.careTipOk}
             </ThemedText>
           </View>
-        </View>
-      );
-    } else if (widget.id === 'recentGrowth') {
-      content = (
-        <View style={[styles.timelineSection, widget.size === 'small' && styles.compactTimelineSection]}>
-          <ThemedText style={[styles.timelineTitle, widget.size === 'small' && styles.compactTimelineTitle]}>{widget.title}</ThemedText>
-          {history.length === 0 ? (
-            <ThemedText style={styles.emptyHistory}>Aún no hay eventos registrados.</ThemedText>
-          ) : (
-            <View style={styles.timelineWrapper}>
-              <View style={styles.timelineTrack} />
-              {history.map((item, index) => (
-                <View key={item.id} style={styles.timelineNode}>
-                  <View style={[styles.nodeDot, index === 2 && styles.lastNodeDot]} />
-                  <View style={[styles.nodeContent, index === 2 && styles.lastNodeContent]}>
-                    <ThemedText style={styles.nodeDate}>{formatDate(item.created_at)}</ThemedText>
-                    <ThemedText style={styles.nodeAction}>{item.action}</ThemedText>
-                  </View>
-                </View>
-              ))}
-            </View>
-          )}
         </View>
       );
     } else {
@@ -301,7 +246,9 @@ export default function DashboardScreen() {
         widget={widget}
         positionVersion={positionVersion}
         style={[styles.widget, widget.size === 'large' ? styles.fullWidth : styles.halfWidth]}
-        onPosition={(id, bounds) => { widgetBounds.current[id] = bounds; }}
+        onPosition={(id, bounds) => {
+          widgetBounds.current[id] = bounds;
+        }}
         onDrag={handleWidgetDrag}
         onLongPress={(selected) => {
           setSelectedWidgetId(selected.id);
@@ -317,27 +264,33 @@ export default function DashboardScreen() {
     );
   };
 
+  const enabledWidgets = widgets.filter((widget) => widget.enabled);
+  const plantWidget = enabledWidgets.find((widget) => widget.id === 'plant');
+  const metricWidgets = enabledWidgets.filter((widget) => widget.id !== 'plant');
+
   return (
     <View style={styles.container}>
       <SafeAreaView edges={['top']} style={styles.topBar}>
         <View style={styles.headerContent}>
-          <View style={styles.logoContainer}>
-            <MaterialIcons name="local-florist" size={24} color={EcoColors.primary} />
-            <ThemedText style={styles.headerTitle}>Digital Garden</ThemedText>
-          </View>
+          <ThemedText style={styles.headerTitle}>{strings.appName}</ThemedText>
           <View style={styles.headerActions}>
             <TouchableOpacity
               style={styles.iconButton}
-              onPress={() => {
-                setSelectedWidgetId(null);
-                setIsWidgetSheetOpen(true);
-              }}
-              accessibilityLabel="Añadir widgets al Dashboard"
+              onPress={() => router.push('/settings')}
+              accessibilityLabel={strings.dashboard.connectSensorsA11y}
+            >
+              <MaterialIcons
+                name={connectionStatus === 'connected' ? 'bluetooth-connected' : 'bluetooth-disabled'}
+                size={22}
+                color={connectionStatus === 'connected' ? EcoColors.primary : EcoColors.outline}
+              />
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.iconButton}
+              onPress={() => setIsPlantPanelOpen(true)}
+              accessibilityLabel={strings.dashboard.editPlantA11y}
             >
               <MaterialIcons name="edit" size={22} color={EcoColors.primary} />
-            </TouchableOpacity>
-            <TouchableOpacity style={styles.iconButton} onPress={() => router.push('/settings')} accessibilityLabel="Conectar sensores">
-              <MaterialIcons name={connectionStatus === 'connected' ? 'bluetooth-connected' : 'bluetooth-disabled'} size={22} color={connectionStatus === 'connected' ? EcoColors.primary : EcoColors.outline} />
             </TouchableOpacity>
           </View>
         </View>
@@ -350,17 +303,39 @@ export default function DashboardScreen() {
         onScrollEndDrag={() => setPositionVersion((version) => version + 1)}
         onMomentumScrollEnd={() => setPositionVersion((version) => version + 1)}
       >
-        <View style={styles.widgetsContainer}>
-          {widgets
-            .filter((widget) => widget.enabled)
-            .map(renderWidget)}
+        {plantWidget && <View style={styles.plantWidgetSection}>{renderWidget(plantWidget)}</View>}
+
+        <View style={styles.metricsSectionHeader}>
+          <View style={styles.metricsTitleWrap}>
+            <ThemedText type="labelSmall" style={styles.sectionLabel}>
+              {strings.dashboard.realTimeMetricsEyebrow}
+            </ThemedText>
+            <ThemedText type="headlineLarge" style={styles.sectionTitle}>
+              {strings.dashboard.realTimeMetricsTitle}
+            </ThemedText>
+          </View>
+          <TouchableOpacity
+            style={styles.customizeButton}
+            onPress={() => {
+              setSelectedWidgetId(null);
+              setIsWidgetSheetOpen(true);
+            }}
+            accessibilityLabel={strings.dashboard.customizeWidgetsA11y}
+          >
+            <MaterialIcons name="dashboard-customize" size={18} color={EcoColors.primary} />
+            <ThemedText style={styles.customizeButtonText}>
+              {strings.dashboard.customizeWidgetsLabel}
+            </ThemedText>
+          </TouchableOpacity>
         </View>
+
+        <View style={styles.widgetsContainer}>{metricWidgets.map(renderWidget)}</View>
       </ScrollView>
 
       <TouchableOpacity
         activeOpacity={0.85}
         style={[styles.fab, { bottom: Math.max(insets.bottom, 16) + 90 }]}
-        accessibilityLabel="Regar ahora"
+        accessibilityLabel={strings.dashboard.waterNowA11y}
       >
         <LinearGradient
           colors={[EcoColors.primary, '#3a7b3a']}
@@ -369,16 +344,17 @@ export default function DashboardScreen() {
           style={styles.fabGradient}
         >
           <MaterialIcons name="water-drop" size={20} color="white" />
-          <ThemedText style={styles.fabText}>Water Now</ThemedText>
+          <ThemedText style={styles.fabText}>{strings.dashboard.waterNow}</ThemedText>
         </LinearGradient>
       </TouchableOpacity>
+
       <WidgetActionSheet
         visible={isWidgetSheetOpen}
         selectedWidget={widgets.find((widget) => widget.id === selectedWidgetId) ?? null}
-        activeWidgets={widgets.filter((widget) => widget.enabled)}
+        activeWidgets={enabledWidgets}
         availableWidgets={widgets.filter((widget) => !widget.enabled)}
-        activeWidgetCount={widgets.filter((widget) => widget.enabled).length}
-        maxWidgets={8}
+        activeWidgetCount={enabledWidgets.length}
+        maxWidgets={MAX_DASHBOARD_WIDGETS}
         onClose={() => setIsWidgetSheetOpen(false)}
         onAdd={addWidget}
         onMove={moveWidget}
@@ -387,6 +363,11 @@ export default function DashboardScreen() {
           if (widget) updateWidget(id, { size: widget.size === 'large' ? 'small' : 'large' });
         }}
         onRemove={(id) => updateWidget(id, { enabled: false })}
+      />
+
+      <PlantSettingsPanel
+        visible={isPlantPanelOpen}
+        onClose={() => setIsPlantPanelOpen(false)}
       />
     </View>
   );
@@ -408,26 +389,21 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     paddingHorizontal: 24,
   },
-  logoContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-  },
   headerActions: {
     flexDirection: 'row',
-    gap: 4,
+    gap: 6,
   },
   headerTitle: {
     fontFamily: 'Manrope_800ExtraBold',
     fontSize: 22,
     color: EcoColors.primary,
-    letterSpacing: -1,
+    letterSpacing: -0.8,
   },
   iconButton: {
     width: 40,
     height: 40,
     borderRadius: 20,
-    backgroundColor: 'rgba(112, 122, 108, 0.05)',
+    backgroundColor: 'rgba(112, 122, 108, 0.06)',
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -435,6 +411,48 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingTop: 16,
     paddingBottom: 160,
+  },
+  plantWidgetSection: {
+    marginBottom: 8,
+  },
+  metricsSectionHeader: {
+    marginTop: 28,
+    marginBottom: 20,
+    paddingHorizontal: 8,
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
+  metricsTitleWrap: {
+    flex: 1,
+  },
+  sectionLabel: {
+    fontSize: 11,
+    fontWeight: '700',
+    textTransform: 'uppercase',
+    letterSpacing: 1.2,
+    color: '#707a6c',
+  },
+  sectionTitle: {
+    fontWeight: '800',
+    color: '#171d14',
+    letterSpacing: -0.5,
+    marginTop: 4,
+  },
+  customizeButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 14,
+    backgroundColor: EcoColors.surfaceContainerLow,
+  },
+  customizeButtonText: {
+    fontSize: 12,
+    fontFamily: 'Inter_600SemiBold',
+    color: EcoColors.primary,
   },
   widgetsContainer: {
     flexDirection: 'row',
@@ -477,79 +495,6 @@ const styles = StyleSheet.create({
     color: '#40493d',
     fontSize: 13,
     lineHeight: 19,
-  },
-  timelineSection: {
-    marginTop: 24,
-    paddingHorizontal: 8,
-  },
-  compactTimelineSection: {
-    marginTop: 8,
-    paddingHorizontal: 2,
-  },
-  timelineTitle: {
-    fontFamily: 'Manrope_700Bold',
-    fontSize: 20,
-    color: '#171d14',
-    marginBottom: 24,
-  },
-  compactTimelineTitle: {
-    fontSize: 16,
-    marginBottom: 12,
-  },
-  timelineWrapper: {
-    paddingLeft: 24,
-    position: 'relative',
-  },
-  timelineTrack: {
-    position: 'absolute',
-    left: 3,
-    top: 6,
-    bottom: 6,
-    width: 2,
-    backgroundColor: EcoColors.outlineVariant,
-    opacity: 0.3,
-  },
-  timelineNode: {
-    position: 'relative',
-    marginBottom: 32,
-  },
-  nodeDot: {
-    position: 'absolute',
-    left: -27,
-    top: 2,
-    width: 12,
-    height: 12,
-    borderRadius: 6,
-    backgroundColor: EcoColors.primary,
-    borderWidth: 3,
-    borderColor: EcoColors.background,
-  },
-  lastNodeDot: {
-    backgroundColor: EcoColors.outlineVariant,
-    opacity: 0.6,
-  },
-  nodeContent: {
-    flex: 1,
-  },
-  lastNodeContent: {
-    opacity: 0.6,
-  },
-  nodeDate: {
-    fontSize: 10,
-    fontFamily: 'Inter_600SemiBold',
-    color: '#707a6c',
-    textTransform: 'uppercase',
-    letterSpacing: 0.5,
-    marginBottom: 2,
-  },
-  nodeAction: {
-    fontSize: 15,
-    fontFamily: 'Inter_600SemiBold',
-    color: '#171d14',
-  },
-  emptyHistory: {
-    color: '#707a6c',
-    marginBottom: 20,
   },
   fab: {
     position: 'absolute',

@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "GardenApp",
+    "name": "App DTESSA",
     "slug": "GardenApp",
     "version": "1.0.0",
     "orientation": "portrait",
@@ -25,7 +25,9 @@
       "permissions": [
         "android.permission.BLUETOOTH",
         "android.permission.BLUETOOTH_ADMIN",
-        "android.permission.BLUETOOTH_CONNECT"
+        "android.permission.BLUETOOTH_CONNECT",
+        "android.permission.CAMERA",
+        "android.permission.RECORD_AUDIO"
       ],
       "package": "com.anonymous.GardenApp"
     },
@@ -61,7 +63,29 @@
           "fineLocationPermissionDescription": "Se requiere tu ubicación para encontrar sensores Bluetooth cercanos."
         }
       ],
-      "expo-sqlite"
+      "expo-sqlite",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "App DTESSA necesita acceso a tu galería para seleccionar una foto de tu planta.",
+          "cameraPermission": "App DTESSA necesita acceso a la cámara para tomar una foto de tu planta."
+        }
+      ],
+      "expo-localization",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "App DTESSA necesita acceso a la cámara para analizar tu planta en vivo.",
+          "microphonePermission": "App DTESSA necesita acceso al micrófono para conversar en vivo.",
+          "recordAudioAndroid": true
+        }
+      ],
+      [
+        "expo-audio",
+        {
+          "microphonePermission": "App DTESSA necesita acceso al micrófono para hablar con el asistente."
+        }
+      ]
     ],
     "experiments": {
       "typedRoutes": true,

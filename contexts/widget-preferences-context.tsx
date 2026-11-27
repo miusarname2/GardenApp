@@ -1,5 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { getDeviceLocale, translate } from '@/i18n';
 
 export interface WidgetItem {
   id: string;
@@ -18,35 +19,53 @@ export interface GardenPreferences {
 
 const STORAGE_KEY = 'garden-widget-preferences-v1';
 
-export const DEFAULT_PREFERENCES: GardenPreferences = {
-  plantName: 'Fiddle Leaf Fig',
-  plantSpecies: 'Ficus lyrata',
-  plantImage: 'garden',
-  dashboardWidgets: [
-    { id: 'plant', title: 'Planta actual', enabled: true, size: 'large' },
-    { id: 'hydration', title: 'Hydration', enabled: true, size: 'small' },
-    { id: 'light', title: 'Light Level', enabled: true, size: 'small' },
-    { id: 'temperature', title: 'Temp', enabled: true, size: 'small' },
-    { id: 'humidity', title: 'Humidity', enabled: true, size: 'small' },
-    { id: 'panelBattery', title: 'Batería de Panel', enabled: true, size: 'small' },
-    { id: 'systemBattery', title: 'Batería de Sistema', enabled: true, size: 'small' },
-    { id: 'growthSnapshot', title: 'Growth Snapshot', enabled: true, size: 'small' },
-    { id: 'careTip', title: 'Plant Care Tip', enabled: false, size: 'large' },
-    { id: 'environment', title: 'Environment', enabled: false, size: 'small' },
-    { id: 'recentGrowth', title: 'Recent Growth', enabled: false, size: 'large' },
-  ],
-  historyWidgets: [
-    { id: 'plant', title: 'Planta activa', enabled: true, size: 'large' },
-    { id: 'growthChart', title: 'Growth Index', enabled: true, size: 'large' },
-    { id: 'growthIndex', title: 'Growth Summary', enabled: true, size: 'large' },
-    { id: 'summary', title: 'Resumen', enabled: true, size: 'large' },
-    { id: 'careTip', title: 'Plant Care Tip', enabled: false, size: 'large' },
-    { id: 'environment', title: 'Environment', enabled: false, size: 'large' },
-    { id: 'events', title: 'Historial de eventos', enabled: false, size: 'large' },
-  ],
-};
+const ALLOWED_DASHBOARD_WIDGET_IDS = new Set([
+  'plant',
+  'hydration',
+  'light',
+  'temperature',
+  'humidity',
+  'panelBattery',
+  'careTip',
+  'environment',
+]);
 
-function mergeWidgets(saved: unknown, defaults: WidgetItem[], limit: number): WidgetItem[] {
+function buildDefaultPreferences(): GardenPreferences {
+  const locale = getDeviceLocale();
+  return {
+    plantName: translate(locale, 'plantCard.defaultName'),
+    plantSpecies: translate(locale, 'plantCard.defaultSpecies'),
+    plantImage: 'garden',
+    dashboardWidgets: [
+      { id: 'plant', title: translate(locale, 'widgets.titles.plant'), enabled: true, size: 'large' },
+      { id: 'hydration', title: translate(locale, 'widgets.titles.hydration'), enabled: true, size: 'small' },
+      { id: 'light', title: translate(locale, 'widgets.titles.light'), enabled: true, size: 'small' },
+      { id: 'temperature', title: translate(locale, 'widgets.titles.temperature'), enabled: true, size: 'small' },
+      { id: 'humidity', title: translate(locale, 'widgets.titles.humidity'), enabled: true, size: 'small' },
+      { id: 'panelBattery', title: translate(locale, 'widgets.titles.panelBattery'), enabled: true, size: 'small' },
+      { id: 'careTip', title: translate(locale, 'widgets.titles.careTip'), enabled: false, size: 'large' },
+      { id: 'environment', title: translate(locale, 'widgets.titles.environment'), enabled: false, size: 'small' },
+    ],
+    historyWidgets: [
+      { id: 'plant', title: translate(locale, 'widgets.titles.plant'), enabled: true, size: 'large' },
+      { id: 'growthChart', title: 'Growth Index', enabled: true, size: 'large' },
+      { id: 'growthIndex', title: 'Growth Summary', enabled: true, size: 'large' },
+      { id: 'summary', title: 'Summary', enabled: true, size: 'large' },
+      { id: 'careTip', title: translate(locale, 'widgets.titles.careTip'), enabled: false, size: 'large' },
+      { id: 'environment', title: translate(locale, 'widgets.titles.environment'), enabled: false, size: 'large' },
+      { id: 'events', title: 'Events', enabled: false, size: 'large' },
+    ],
+  };
+}
+
+export const DEFAULT_PREFERENCES: GardenPreferences = buildDefaultPreferences();
+
+function mergeWidgets(
+  saved: unknown,
+  defaults: WidgetItem[],
+  limit: number,
+  allowedIds?: Set<string>,
+): WidgetItem[] {
   const savedWidgets: unknown[] = Array.isArray(saved) ? saved : [];
   const merged = defaults.map((defaultWidget) => {
     const stored = savedWidgets.find(
@@ -55,7 +74,7 @@ function mergeWidgets(saved: unknown, defaults: WidgetItem[], limit: number): Wi
     );
     return {
       ...defaultWidget,
-      title: typeof stored?.title === 'string' ? stored.title : defaultWidget.title,
+      title: defaultWidget.title,
       enabled: typeof stored?.enabled === 'boolean' ? stored.enabled : defaultWidget.enabled,
       size: stored?.size === 'small' || stored?.size === 'large' ? stored.size : defaultWidget.size,
     };
@@ -67,6 +86,7 @@ function mergeWidgets(saved: unknown, defaults: WidgetItem[], limit: number): Wi
       item !== null &&
       'id' in item &&
       typeof item.id === 'string' &&
+      (!allowedIds || allowedIds.has(item.id)) &&
       !defaults.some((widget) => widget.id === item.id)
     ) {
       const customWidget = item as Record<string, unknown>;
@@ -97,6 +117,7 @@ function mergeWidgets(saved: unknown, defaults: WidgetItem[], limit: number): Wi
     if (secondIndex < 0) return -1;
     return firstIndex - secondIndex;
   });
+
   let enabledCount = 0;
   return sorted.map((widget) => {
     if (!widget.enabled) return widget;
@@ -106,15 +127,21 @@ function mergeWidgets(saved: unknown, defaults: WidgetItem[], limit: number): Wi
 }
 
 function mergePreferences(saved: unknown): GardenPreferences {
-  if (typeof saved !== 'object' || saved === null) return DEFAULT_PREFERENCES;
+  const defaults = buildDefaultPreferences();
+  if (typeof saved !== 'object' || saved === null) return defaults;
   const value = saved as Partial<GardenPreferences>;
 
   return {
-    plantName: typeof value.plantName === 'string' ? value.plantName : DEFAULT_PREFERENCES.plantName,
-    plantSpecies: typeof value.plantSpecies === 'string' ? value.plantSpecies : DEFAULT_PREFERENCES.plantSpecies,
-    plantImage: typeof value.plantImage === 'string' ? value.plantImage : DEFAULT_PREFERENCES.plantImage,
-    dashboardWidgets: mergeWidgets(value.dashboardWidgets, DEFAULT_PREFERENCES.dashboardWidgets, 8),
-    historyWidgets: mergeWidgets(value.historyWidgets, DEFAULT_PREFERENCES.historyWidgets, 4),
+    plantName: typeof value.plantName === 'string' ? value.plantName : defaults.plantName,
+    plantSpecies: typeof value.plantSpecies === 'string' ? value.plantSpecies : defaults.plantSpecies,
+    plantImage: typeof value.plantImage === 'string' ? value.plantImage : defaults.plantImage,
+    dashboardWidgets: mergeWidgets(
+      value.dashboardWidgets,
+      defaults.dashboardWidgets,
+      8,
+      ALLOWED_DASHBOARD_WIDGET_IDS,
+    ),
+    historyWidgets: mergeWidgets(value.historyWidgets, defaults.historyWidgets, 4),
   };
 }
 
@@ -128,7 +155,7 @@ interface WidgetPreferencesContextValue {
 const WidgetPreferencesContext = createContext<WidgetPreferencesContextValue | null>(null);
 
 export function WidgetPreferencesProvider({ children }: { children: React.ReactNode }) {
-  const [preferences, setPreferences] = useState(DEFAULT_PREFERENCES);
+  const [preferences, setPreferences] = useState<GardenPreferences>(() => buildDefaultPreferences());
   const [isLoaded, setIsLoaded] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -141,7 +168,7 @@ export function WidgetPreferencesProvider({ children }: { children: React.ReactN
         if (active && stored) setPreferences(mergePreferences(JSON.parse(stored)));
       } catch (error) {
         console.warn('[WidgetPreferences] Failed to load saved preferences:', error);
-        if (active) setLoadError('No se pudieron cargar las preferencias guardadas.');
+        if (active) setLoadError(translate(getDeviceLocale(), 'plantSettings.loadError'));
       } finally {
         if (active) setIsLoaded(true);
       }
