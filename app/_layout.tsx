@@ -6,6 +6,7 @@ import { useEffect } from 'react';
 import 'react-native-reanimated';
 
 import { AgentProvider } from '@/contexts/agent-context';
+import { FarmProvider } from '@/contexts/farm-context';
 import { SensorDataProvider } from '@/contexts/sensor-context';
 import { SmartIrrProvider } from '@/contexts/smartirr-context';
 import { WidgetPreferencesProvider } from '@/contexts/widget-preferences-context';
@@ -58,18 +59,20 @@ export default function RootLayout() {
   return (
     <ThemeProvider value={colorScheme === 'dark' ? DarkTheme : DefaultTheme}>
       <WidgetPreferencesProvider>
-        <SensorDataProvider>
-          <SmartIrrProvider>
-            <AgentProvider>
-              <Stack>
-                <Stack.Screen name="(tabs)" options={{ headerShown: false, title: strings.appName }} />
-                <Stack.Screen name="settings" options={{ headerShown: false, title: strings.appName }} />
-                <Stack.Screen name="modal" options={{ presentation: 'modal', title: strings.appName }} />
-              </Stack>
-              <StatusBar style="auto" />
-            </AgentProvider>
-          </SmartIrrProvider>
-        </SensorDataProvider>
+        <FarmProvider>
+          <SensorDataProvider>
+            <SmartIrrProvider>
+              <AgentProvider>
+                <Stack>
+                  <Stack.Screen name="(tabs)" options={{ headerShown: false, title: strings.appName }} />
+                  <Stack.Screen name="settings" options={{ headerShown: false, title: strings.appName }} />
+                  <Stack.Screen name="modal" options={{ presentation: 'modal', title: strings.appName }} />
+                </Stack>
+                <StatusBar style="auto" />
+              </AgentProvider>
+            </SmartIrrProvider>
+          </SensorDataProvider>
+        </FarmProvider>
       </WidgetPreferencesProvider>
     </ThemeProvider>
   );

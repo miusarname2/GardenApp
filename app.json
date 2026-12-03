@@ -27,7 +27,9 @@
         "android.permission.BLUETOOTH_ADMIN",
         "android.permission.BLUETOOTH_CONNECT",
         "android.permission.CAMERA",
-        "android.permission.RECORD_AUDIO"
+        "android.permission.RECORD_AUDIO",
+        "android.permission.ACCESS_FINE_LOCATION",
+        "android.permission.ACCESS_COARSE_LOCATION"
       ],
       "package": "com.anonymous.GardenApp"
     },
@@ -84,6 +86,12 @@
         "expo-audio",
         {
           "microphonePermission": "App DTESSA necesita acceso al micrófono para hablar con el asistente."
+        }
+      ],
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "App DTESSA necesita tu ubicación para registrar las coordenadas de tu finca y predios."
         }
       ]
     ],

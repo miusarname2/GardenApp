@@ -24,10 +24,15 @@ import Animated, {
 } from 'react-native-reanimated';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
+import { CatalogoEspeciesPanel } from '@/components/farm/CatalogoEspeciesPanel';
+import { DiagnosticoPanel } from '@/components/farm/DiagnosticoPanel';
+import { FarmPredioPanel } from '@/components/farm/FarmPredioPanel';
+import { PlanificadorProyectoPanel } from '@/components/farm/PlanificadorProyectoPanel';
 import { PlantSettingsPanel } from '@/components/PlantSettingsPanel';
 import { ThemedText } from '@/components/themed-text';
 import { bleManager } from '@/constants/ble';
 import { EcoColors } from '@/constants/theme';
+import { useFarm } from '@/contexts/farm-context';
 import { useSensorContext } from '@/contexts/sensor-context';
 import { useTranslation } from '@/i18n';
 import { isAiProxyConfigured } from '@/services/agent/ai-proxy-client';
@@ -69,7 +74,14 @@ export default function SettingsScreen() {
   const [devices, setDevices] = useState<Record<string, Device>>({});
   const [currentPage, setCurrentPage] = useState(1);
   const [isPlantPanelOpen, setIsPlantPanelOpen] = useState(false);
+  const [isFarmPanelOpen, setIsFarmPanelOpen] = useState(false);
+  const [isDiagnosticoPanelOpen, setIsDiagnosticoPanelOpen] = useState(false);
+  const [isCatalogoPanelOpen, setIsCatalogoPanelOpen] = useState(false);
+  const [isPlanificadorPanelOpen, setIsPlanificadorPanelOpen] = useState(false);
   const PAGE_SIZE = 6;
+
+  const { activeFinca, activePredio, diagnostico, especies, selectedSpeciesIds, proyectos } =
+    useFarm();
 
   const {
     connectionStatus,
@@ -236,6 +248,82 @@ export default function SettingsScreen() {
             </ThemedText>
             <ThemedText style={styles.plantSettingsDescription}>
               {strings.settings.plantCardSubtitle}
+            </ThemedText>
+          </View>
+          <MaterialIcons name="chevron-right" size={24} color={EcoColors.outline} />
+        </TouchableOpacity>
+
+        <View style={[styles.sectionHeader, { marginBottom: 10 }]}>
+          <ThemedText style={styles.sectionTitle}>Finca, Predios y Reforestación</ThemedText>
+        </View>
+
+        <TouchableOpacity
+          style={styles.plantSettingsCard}
+          onPress={() => setIsFarmPanelOpen(true)}
+        >
+          <View style={styles.plantSettingsIcon}>
+            <MaterialIcons name="agriculture" size={22} color={EcoColors.primary} />
+          </View>
+          <View style={styles.plantSettingsText}>
+            <ThemedText style={styles.plantSettingsTitle}>Fincas y Predios</ThemedText>
+            <ThemedText style={styles.plantSettingsDescription}>
+              {activeFinca
+                ? `${activeFinca.nombre} · ${activePredio?.nombre ?? 'Sin predio'}`
+                : 'Gestiona tus fincas, lotes y ubicación GPS'}
+            </ThemedText>
+          </View>
+          <MaterialIcons name="chevron-right" size={24} color={EcoColors.outline} />
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={styles.plantSettingsCard}
+          onPress={() => setIsDiagnosticoPanelOpen(true)}
+        >
+          <View style={styles.plantSettingsIcon}>
+            <MaterialIcons name="biotech" size={22} color={EcoColors.primary} />
+          </View>
+          <View style={styles.plantSettingsText}>
+            <ThemedText style={styles.plantSettingsTitle}>
+              Parámetros del Predio y Diagnóstico
+            </ThemedText>
+            <ThemedText style={styles.plantSettingsDescription}>
+              {diagnostico
+                ? `pH ${diagnostico.ph ?? '—'} · ${diagnostico.precipitacion_anual_mm ?? '—'} mm/año · Mapa y GPS`
+                : 'Configura matriz edáfica, clima y ubicación'}
+            </ThemedText>
+          </View>
+          <MaterialIcons name="chevron-right" size={24} color={EcoColors.outline} />
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={styles.plantSettingsCard}
+          onPress={() => setIsCatalogoPanelOpen(true)}
+        >
+          <View style={styles.plantSettingsIcon}>
+            <MaterialIcons name="park" size={22} color={EcoColors.primary} />
+          </View>
+          <View style={styles.plantSettingsText}>
+            <ThemedText style={styles.plantSettingsTitle}>Catálogo de Especies</ThemedText>
+            <ThemedText style={styles.plantSettingsDescription}>
+              {`${especies.length} especies disponibles · ${selectedSpeciesIds.length} seleccionadas`}
+            </ThemedText>
+          </View>
+          <MaterialIcons name="chevron-right" size={24} color={EcoColors.outline} />
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={styles.plantSettingsCard}
+          onPress={() => setIsPlanificadorPanelOpen(true)}
+        >
+          <View style={styles.plantSettingsIcon}>
+            <MaterialIcons name="architecture" size={22} color={EcoColors.primary} />
+          </View>
+          <View style={styles.plantSettingsText}>
+            <ThemedText style={styles.plantSettingsTitle}>Planificador y Proyecto</ThemedText>
+            <ThemedText style={styles.plantSettingsDescription}>
+              {proyectos.length > 0
+                ? `${proyectos.length} proyecto(s) en ${activePredio?.nombre ?? 'este predio'}`
+                : 'Calcula plántulas, compost, agua e insumos'}
             </ThemedText>
           </View>
           <MaterialIcons name="chevron-right" size={24} color={EcoColors.outline} />
@@ -547,6 +635,26 @@ export default function SettingsScreen() {
       <PlantSettingsPanel
         visible={isPlantPanelOpen}
         onClose={() => setIsPlantPanelOpen(false)}
+      />
+
+      <FarmPredioPanel
+        visible={isFarmPanelOpen}
+        onClose={() => setIsFarmPanelOpen(false)}
+      />
+
+      <DiagnosticoPanel
+        visible={isDiagnosticoPanelOpen}
+        onClose={() => setIsDiagnosticoPanelOpen(false)}
+      />
+
+      <CatalogoEspeciesPanel
+        visible={isCatalogoPanelOpen}
+        onClose={() => setIsCatalogoPanelOpen(false)}
+      />
+
+      <PlanificadorProyectoPanel
+        visible={isPlanificadorPanelOpen}
+        onClose={() => setIsPlanificadorPanelOpen(false)}
       />
     </View>
   );
