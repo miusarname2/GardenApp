@@ -1,7 +1,7 @@
-"""Stateless FastAPI AI proxy for App DTESSA.
+"""Stateless FastAPI AI proxy for App DTESSA powered by Groq.
 
-Keeps GEMINI_API_KEY exclusively on the server and translates the app's
-canonical /v1/chat contract to Google's official `google-genai` SDK.
+Keeps GROQ_API_KEY exclusively on the server and translates the app's
+canonical /v1/chat and /v1/species/catalog contracts to Groq's Python SDK.
 Never executes tools, never stores conversations or images, and never logs
 message contents, tokens, or provider secrets.
 """
@@ -25,8 +25,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from google import genai
-from google.genai import types
+from groq import Groq
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 load_dotenv()
@@ -49,9 +48,12 @@ class Settings:
     """Runtime settings loaded strictly from environment variables."""
 
     def __init__(self) -> None:
-        self.gemini_api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        self.groq_api_key = os.getenv("GROQ_API_KEY", "").strip()
         self.app_token = os.getenv("APP_TOKEN", "").strip()
-        self.model_name = os.getenv("MODEL_NAME", "").strip()
+        self.model_name = os.getenv("MODEL_NAME", "").strip() or "llama-3.3-70b-versatile"
+        self.vision_model_name = (
+            os.getenv("VISION_MODEL_NAME", "").strip() or "meta-llama/llama-4-scout-17b-16e-instruct"
+        )
         self.rate_limit_per_minute = self._int_env("RATE_LIMIT_PER_MINUTE", 20, min_val=1)
         self.max_body_bytes = self._int_env("MAX_BODY_BYTES", 4 * 1024 * 1024, min_val=1024)
         self.max_image_bytes = self._int_env("MAX_IMAGE_BYTES", 2 * 1024 * 1024, min_val=1024)
@@ -69,8 +71,8 @@ class Settings:
 
     def validate_required(self) -> None:
         missing = []
-        if not self.gemini_api_key:
-            missing.append("GEMINI_API_KEY")
+        if not self.groq_api_key:
+            missing.append("GROQ_API_KEY")
         if not self.app_token:
             missing.append("APP_TOKEN")
         if not self.model_name:
@@ -195,9 +197,6 @@ class InMemoryRateLimiter:
 
 
 def extract_client_ip(request: Request) -> str:
-    # Behind a hosting reverse proxy (Render/Cloud Run/Railway/Fly), a client can spoof leftmost entries
-    # of X-Forwarded-For, whereas the proxy appends the real peer IP at the end (rightmost entry).
-    # When running with `uvicorn --proxy-headers`, request.client.host is also populated from the proxy.
     xff = request.headers.get("x-forwarded-for", "").strip()
     if xff:
         candidates = [entry.strip() for entry in xff.split(",") if entry.strip()]
@@ -206,145 +205,96 @@ def extract_client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
-# Isolated schema converter: adapts JSON Schema tool definitions from the app into
-# `google.genai.types.FunctionDeclaration` using `parameters_json_schema` / `types.Schema`.
-def convert_tools_to_genai(tools: list[ToolDefinition]) -> list[types.Tool]:
+def convert_tools_to_groq(tools: list[ToolDefinition]) -> list[dict[str, Any]]:
     if not tools:
         return []
 
-    declarations: list[types.FunctionDeclaration] = []
+    converted: list[dict[str, Any]] = []
     for tool in tools:
         schema_dict = tool.parameters if isinstance(tool.parameters, dict) else {"type": "object", "properties": {}}
-        declarations.append(
-            types.FunctionDeclaration(
-                name=tool.name,
-                description=tool.description,
-                parameters_json_schema=schema_dict,
-            )
+        converted.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": schema_dict,
+                },
+            }
         )
-    return [types.Tool(function_declarations=declarations)]
+    return converted
 
 
-def convert_messages_to_genai(
+def convert_messages_to_groq(
+    system_prompt: str,
     messages: list[ChatMessage],
-    image_bytes: Optional[bytes],
+    image_b64: Optional[str],
     image_mime: Optional[str],
-) -> list[types.Content]:
-    contents: list[types.Content] = []
-    last_user_idx = -1
+) -> list[dict[str, Any]]:
+    groq_messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
 
+    last_user_idx = -1
     for idx, msg in enumerate(messages):
         if msg.role == "user":
             last_user_idx = idx
 
-    pending_calls: list[tuple[str, str]] = []
-    tool_buffer: list[tuple[int, types.Part]] = []
-
-    def flush_tool_buffer() -> None:
-        if not tool_buffer:
-            return
-        tool_buffer.sort(key=lambda item: item[0])
-        contents.append(types.Content(role="user", parts=[part for _, part in tool_buffer]))
-        tool_buffer.clear()
-
-    call_order_index: dict[str, int] = {}
-
     for idx, msg in enumerate(messages):
-        if msg.role == "tool":
-            if not msg.name:
-                raise HTTPException(status_code=400, detail="Tool message requires name")
-            if not pending_calls:
-                raise HTTPException(status_code=400, detail="Unexpected tool message without pending call")
-
-            matched_idx: Optional[int] = None
-            if msg.tool_call_id:
-                for pos, (tc_id, tc_name) in enumerate(pending_calls):
-                    if tc_id == msg.tool_call_id:
-                        if tc_name != msg.name:
-                            raise HTTPException(status_code=400, detail="Tool name does not match tool_call_id")
-                        matched_idx = pos
-                        break
-            else:
-                for pos, (_, tc_name) in enumerate(pending_calls):
-                    if tc_name == msg.name:
-                        matched_idx = pos
-                        break
-
-            if matched_idx is None:
-                raise HTTPException(status_code=400, detail="Tool message does not match any pending tool_call")
-
-            matched_id, matched_name = pending_calls.pop(matched_idx)
-            raw_content = (msg.content or "").strip()
-            try:
-                loaded = json.loads(raw_content) if raw_content else {}
-                parsed_response = loaded if isinstance(loaded, dict) else {"result": loaded}
-            except json.JSONDecodeError:
-                parsed_response = {"result": raw_content}
-
-            order_pos = call_order_index.get(matched_id, len(tool_buffer))
-            tool_buffer.append(
-                (
-                    order_pos,
-                    types.Part.from_function_response(
-                        name=matched_name,
-                        response=parsed_response,
-                    ),
-                )
-            )
-            continue
-
-        flush_tool_buffer()
-        pending_calls.clear()
-        call_order_index.clear()
-
         if msg.role == "user":
-            parts: list[types.Part] = []
-            if msg.content:
-                parts.append(types.Part.from_text(text=msg.content))
-            if idx == last_user_idx and image_bytes is not None and image_mime is not None:
-                parts.append(types.Part.from_bytes(data=image_bytes, mime_type=image_mime))
-            if parts:
-                contents.append(types.Content(role="user", parts=parts))
+            has_image = idx == last_user_idx and image_b64 is not None and image_mime is not None
+            if has_image:
+                parts: list[dict[str, Any]] = []
+                if msg.content:
+                    parts.append({"type": "text", "text": msg.content})
+                parts.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{image_mime};base64,{image_b64}"},
+                    }
+                )
+                groq_messages.append({"role": "user", "content": parts})
+            elif msg.content:
+                groq_messages.append({"role": "user", "content": msg.content})
 
         elif msg.role == "assistant":
-            parts = []
-            if msg.content:
-                parts.append(types.Part.from_text(text=msg.content))
+            entry: dict[str, Any] = {"role": "assistant", "content": msg.content or ""}
             if msg.tool_calls:
-                for order_pos, tc in enumerate(msg.tool_calls):
-                    pending_calls.append((tc.id, tc.name))
-                    call_order_index[tc.id] = order_pos
-                    parts.append(
-                        types.Part.from_function_call(
-                            name=tc.name,
-                            args=tc.arguments,
-                        )
-                    )
-            if parts:
-                contents.append(types.Content(role="model", parts=parts))
+                entry["tool_calls"] = [
+                    {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.name,
+                            "arguments": json.dumps(tc.arguments),
+                        },
+                    }
+                    for tc in msg.tool_calls
+                ]
+            groq_messages.append(entry)
 
-    flush_tool_buffer()
-    return contents
+        elif msg.role == "tool":
+            if not msg.name:
+                raise HTTPException(status_code=400, detail="Tool message requires name")
+            groq_messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": msg.tool_call_id or f"tc_{uuid.uuid4().hex[:8]}",
+                    "content": msg.content or "{}",
+                }
+            )
+
+    return groq_messages
 
 
 def map_finish_reason(
-    response: types.GenerateContentResponse,
+    raw_reason: Optional[str],
     has_tool_calls: bool,
 ) -> Literal["stop", "tool_calls", "length", "blocked"]:
     if has_tool_calls:
         return "tool_calls"
-
-    if response.prompt_feedback and response.prompt_feedback.block_reason:
-        return "blocked"
-
-    candidates = response.candidates or []
-    if not candidates:
-        return "blocked"
-
-    reason = str(candidates[0].finish_reason or "").upper()
-    if "MAX_TOKENS" in reason or "LENGTH" in reason:
+    reason = str(raw_reason or "").lower()
+    if reason == "length":
         return "length"
-    if any(flag in reason for flag in ("SAFETY", "BLOCK", "PROHIBITED", "RECITATION", "SPII")):
+    if "content_filter" in reason:
         return "blocked"
     return "stop"
 
@@ -352,11 +302,10 @@ def map_finish_reason(
 def decode_and_validate_image(
     image: Optional[ImagePayload],
     max_image_bytes: int,
-) -> tuple[Optional[bytes], Optional[str]]:
+) -> tuple[Optional[str], Optional[str]]:
     if image is None:
         return None, None
 
-    # Quick base64 length upper-bound guard before decoding
     if len(image.data_base64) > (max_image_bytes * 4) // 3 + 16:
         raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail="image_too_large")
 
@@ -370,37 +319,30 @@ def decode_and_validate_image(
     if len(decoded) > max_image_bytes:
         raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail="image_too_large")
 
-    return decoded, image.mime_type
+    return base64.b64encode(decoded).decode("ascii"), image.mime_type
 
 
 settings = Settings()
 rate_limiter = InMemoryRateLimiter(settings.rate_limit_per_minute)
-genai_client: Optional[genai.Client] = None
+groq_client: Optional[Groq] = None
+
+
+def get_groq_client() -> Optional[Groq]:
+    global groq_client
+    if groq_client is None and settings.groq_api_key:
+        groq_client = Groq(api_key=settings.groq_api_key)
+    return groq_client
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    global genai_client
     settings.validate_required()
-    genai_client = genai.Client(
-        api_key=settings.gemini_api_key,
-        http_options=types.HttpOptions(timeout=settings.request_timeout_seconds * 1000),
-    )
+    get_groq_client()
+    logger.info("Groq AI proxy initialized (model=%s)", settings.model_name)
     yield
-    genai_client = None
 
 
-# No CORSMiddleware: CORS stays closed because only native mobile clients consume this API.
-app = FastAPI(title="App DTESSA AI Proxy", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
-
-
-@app.middleware("http")
-async def request_audit_middleware(request: Request, call_next):
-    started = time.monotonic()
-    response = await call_next(request)
-    duration_ms = int((time.monotonic() - started) * 1000)
-    logger.info("%s %s -> %s (%d ms)", request.method, request.url.path, response.status_code, duration_ms)
-    return response
+app = FastAPI(title="DTESSA AI Proxy (Groq)", version="1.1.0", lifespan=lifespan)
 
 
 @app.exception_handler(RequestValidationError)
@@ -421,7 +363,7 @@ async def http_exception_handler(_: Request, exc: HTTPException):
 
 @app.get("/health")
 async def health():
-    return {"status": "ok"}
+    return {"status": "ok", "provider": "groq"}
 
 
 @app.post("/v1/chat", response_model=ChatResponse)
@@ -432,7 +374,7 @@ async def chat_endpoint(request: Request):
     if scheme.lower() != "bearer" or not token or not hmac.compare_digest(token, settings.app_token):
         return error_response(401, "unauthorized", "Invalid or missing authorization token.")
 
-    # 2. Reject oversized requests via Content-Length before reading or parsing body
+    # 2. Reject oversized requests via Content-Length
     content_length = request.headers.get("content-length")
     if content_length is not None:
         try:
@@ -449,7 +391,7 @@ async def chat_endpoint(request: Request):
     if not rate_limiter.allow(client_ip):
         return error_response(429, "rate_limited", "Too many requests. Please wait a moment.")
 
-    # 4. Bounded streaming read before JSON parsing (guards chunked payloads too)
+    # 4. Bounded streaming read
     chunks: list[bytes] = []
     total_bytes = 0
     async for chunk in request.stream():
@@ -466,38 +408,36 @@ async def chat_endpoint(request: Request):
     except Exception:
         return error_response(400, "bad_request", "Invalid JSON payload.")
 
-    image_bytes, image_mime = decode_and_validate_image(chat_req.image, settings.max_image_bytes)
+    image_b64, image_mime = decode_and_validate_image(chat_req.image, settings.max_image_bytes)
 
-    if genai_client is None:
+    client = get_groq_client()
+    if client is None:
         return error_response(502, "upstream_error", "AI client is not initialized.")
-
-    # 5. Build provider payload (tools are never executed on the server)
-    genai_tools = convert_tools_to_genai(chat_req.tools)
-    genai_contents = convert_messages_to_genai(chat_req.messages, image_bytes, image_mime)
-    if not genai_contents:
-        return error_response(400, "bad_request", "At least one valid message is required.")
 
     language_hint = (
         "Active user language: English (en)."
         if chat_req.language == "en"
         else "Idioma activo del usuario: Español de España (es-ES)."
     )
-    gen_config = types.GenerateContentConfig(
-        system_instruction=f"{chat_req.system}\n\n{language_hint}",
-        tools=genai_tools if genai_tools else None,
-        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-        temperature=0.35,
-        max_output_tokens=1024,
-    )
+    system_prompt = f"{chat_req.system}\n\n{language_hint}"
+    groq_messages = convert_messages_to_groq(system_prompt, chat_req.messages, image_b64, image_mime)
+    groq_tools = convert_tools_to_groq(chat_req.tools)
+
+    active_model = settings.vision_model_name if image_b64 is not None else settings.model_name
+
+    kwargs: dict[str, Any] = {
+        "model": active_model,
+        "messages": groq_messages,
+        "temperature": 0.35,
+        "max_tokens": 1024,
+    }
+    if groq_tools and image_b64 is None:
+        kwargs["tools"] = groq_tools
+        kwargs["tool_choice"] = "auto"
 
     try:
         response = await asyncio.wait_for(
-            asyncio.to_thread(
-                genai_client.models.generate_content,
-                model=settings.model_name,
-                contents=genai_contents,
-                config=gen_config,
-            ),
+            asyncio.to_thread(client.chat.completions.create, **kwargs),
             timeout=settings.request_timeout_seconds,
         )
     except asyncio.TimeoutError:
@@ -505,30 +445,33 @@ async def chat_endpoint(request: Request):
     except Exception:
         return error_response(502, "upstream_error", "AI provider request failed.")
 
-    # 6. Extract text & tool_calls cleanly
-    text_parts: list[str] = []
+    choices = response.choices or []
+    if not choices:
+        return ChatResponse(text=None, tool_calls=[], finish_reason="blocked")
+
+    choice = choices[0]
+    message = choice.message
+    combined_text = (message.content or "").strip() or None
+
     tool_calls: list[ToolCallPayload] = []
-
-    candidates = response.candidates or []
-    if candidates and candidates[0].content and candidates[0].content.parts:
-        for part in candidates[0].content.parts:
-            if getattr(part, "thought", False):
-                continue
-            if part.text:
-                text_parts.append(part.text)
-            if part.function_call and part.function_call.name:
-                raw_args = part.function_call.args
-                args_dict = dict(raw_args) if isinstance(raw_args, dict) else {}
-                tool_calls.append(
-                    ToolCallPayload(
-                        id=f"tc_{uuid.uuid4().hex[:12]}",
-                        name=part.function_call.name,
-                        arguments=args_dict,
-                    )
+    if message.tool_calls:
+        for tc in message.tool_calls:
+            fn = tc.function
+            try:
+                args_dict = json.loads(fn.arguments) if fn.arguments else {}
+                if not isinstance(args_dict, dict):
+                    args_dict = {}
+            except json.JSONDecodeError:
+                args_dict = {}
+            tool_calls.append(
+                ToolCallPayload(
+                    id=tc.id or f"tc_{uuid.uuid4().hex[:12]}",
+                    name=fn.name,
+                    arguments=args_dict,
                 )
+            )
 
-    combined_text = "".join(text_parts).strip() or None
-    finish_reason = map_finish_reason(response, has_tool_calls=len(tool_calls) > 0)
+    finish_reason = map_finish_reason(choice.finish_reason, has_tool_calls=len(tool_calls) > 0)
 
     return ChatResponse(
         text=combined_text,
@@ -636,9 +579,10 @@ async def species_catalog_endpoint(request: Request):
     existing = {name.strip().lower() for name in req.existing_names if name.strip()}
     candidates = [item for item in FALLBACK_CATALOG_SPECIES if item["nombre_comun"].lower() not in existing]
 
-    if not candidates and genai_client is not None:
+    client = get_groq_client()
+    if not candidates and client is not None:
         prompt = (
-            "Devuelve un JSON con clave 'species' (lista de 3 especies vegetales nativas neotropicales distintas a: "
+            "Devuelve únicamente un JSON válido con clave 'species' (lista de 3 especies vegetales nativas neotropicales distintas a: "
             f"{', '.join(req.existing_names[:20])}), adaptadas a altitud {req.altitud_msnm} msnm, pH {req.ph}, "
             f"precipitación {req.precipitacion_mm} mm/año. Campos por objeto: "
             "nombre_comun, nombre_cientifico, estrato, grupo_funcional, servicios (lista de 2-3 strings), "
@@ -647,18 +591,17 @@ async def species_catalog_endpoint(request: Request):
         try:
             resp = await asyncio.wait_for(
                 asyncio.to_thread(
-                    genai_client.models.generate_content,
+                    client.chat.completions.create,
                     model=settings.model_name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        temperature=0.4,
-                        max_output_tokens=1024,
-                    ),
+                    messages=[{"role": "user", "content": prompt}],
+                    response_format={"type": "json_object"},
+                    temperature=0.4,
+                    max_tokens=1024,
                 ),
                 timeout=settings.request_timeout_seconds,
             )
-            parsed = json.loads(resp.text or "{}")
+            content_text = resp.choices[0].message.content if resp.choices else "{}"
+            parsed = json.loads(content_text or "{}")
             raw_list = parsed.get("species", []) if isinstance(parsed, dict) else []
             for idx, item in enumerate(raw_list):
                 if isinstance(item, dict) and item.get("nombre_comun"):
